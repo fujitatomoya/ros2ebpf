@@ -21,6 +21,43 @@ static const char *map_names[ROS2EBPF_MI_COUNT] = {
     [ROS2EBPF_MI_UDP_DROPS]     = ROS2EBPF_MAP_UDP_DROPS,
 };
 
+/* A lookup copies as many bytes as the map's value has, whatever the size of our buffer. */
+static const struct { __u32 key, value; } map_sizes[ROS2EBPF_MI_COUNT] = {
+    [ROS2EBPF_MI_CONFIG]        = { sizeof(__u32), sizeof(struct ros2ebpf_config) },
+    [ROS2EBPF_MI_ENDPOINTS]     = { sizeof(struct ros2ebpf_endpoint_key), sizeof(struct ros2ebpf_endpoint_stats) },
+    [ROS2EBPF_MI_ENDPOINT_INFO] = { sizeof(struct ros2ebpf_endpoint_key), sizeof(struct ros2ebpf_endpoint_info) },
+    [ROS2EBPF_MI_PROCESSES]     = { sizeof(__u32), sizeof(struct ros2ebpf_process_info) },
+    [ROS2EBPF_MI_SELF]          = { sizeof(__u32), sizeof(__u64) },
+    [ROS2EBPF_MI_UDP_DROPS]     = { sizeof(struct ros2ebpf_udp_key), sizeof(struct ros2ebpf_udp_stats) },
+};
+
+/* 0 if the map has the layout this binary was built for, else -errno. No lookup before the size check. */
+static int check_layout(int fd, int idx, const char *path)
+{
+    struct bpf_map_info mi = { 0 };
+    __u32 len = sizeof(mi);
+    if (bpf_obj_get_info_by_fd(fd, &mi, &len))
+        return -errno;
+    if (mi.key_size != map_sizes[idx].key || mi.value_size != map_sizes[idx].value) {
+        fprintf(stderr, "%s: key/value size %u/%u, expected %u/%u: the maps belong to a ros2ebpfd of another "
+                "version (this reader has map ABI %d)\n", path, mi.key_size, mi.value_size,
+                map_sizes[idx].key, map_sizes[idx].value, ROS2EBPF_MAP_ABI);
+        return -EPROTO;
+    }
+    if (idx == ROS2EBPF_MI_CONFIG) {
+        struct ros2ebpf_config c;
+        __u32 zero = 0;
+        if (bpf_map_lookup_elem(fd, &zero, &c))
+            return -errno;
+        if (c.abi != 0 && c.abi != ROS2EBPF_MAP_ABI) {      /* 0: the daemon has not written it yet */
+            fprintf(stderr, "%s: map ABI %u, expected %d: the maps belong to a ros2ebpfd of another version\n",
+                    path, c.abi, ROS2EBPF_MAP_ABI);
+            return -EPROTO;
+        }
+    }
+    return 0;
+}
+
 int ros2ebpf_maps_open(struct ros2ebpf_maps *m, const char *pin_root)
 {
     for (int i = 0; i < ROS2EBPF_MI_COUNT; i++)
@@ -37,6 +74,11 @@ int ros2ebpf_maps_open(struct ros2ebpf_maps *m, const char *pin_root)
             return err;
         }
         m->fd[i] = fd;
+        int rc = check_layout(fd, i, path);
+        if (rc) {
+            ros2ebpf_maps_close(m);
+            return rc;
+        }
     }
     return 0;
 }

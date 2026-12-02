@@ -34,7 +34,9 @@ Assertions on `ros2ebpf-ctl metrics`:
 - short-lived client processes are swept (bounded number of process series);
 - `disable take` turns the family off and `status -q` stays 0; `enable take` re-attaches 2/2 links;
 - counters survive `ros2 ebpf stop` + `ros2 ebpf start` (pinned maps);
-- `ros2 ebpf status` and `ros2 ebpf top --once` (mainline ros2cli) against the daemon.
+- `ros2 ebpf status` and `ros2 ebpf top --once` (mainline ros2cli) against the daemon;
+- changed `histogram_buckets_seconds`: histograms restart from zero on reload and on restart, the publish counter goes on; a reload without a change keeps them;
+- `ros2ebpf-exporter --once` reads the daemon's maps, and refuses a map of another size or ABI.
 
 Last verified run (kernel 7.0 host, ros2dev:rolling container, mainline source):
 

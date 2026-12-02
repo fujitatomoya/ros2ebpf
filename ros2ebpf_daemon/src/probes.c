@@ -529,6 +529,29 @@ int probes_total_expected(const struct probes *p)
 
 /* ---- config and filter maps ----------------------------------------------- */
 
+/* The counts of hist[] only mean something with the bounds they were recorded under: start the
+ * histograms (and their _sum) again, the other counters go on. As in probes_write_filters(), a hit
+ * that lands between lookup and update can be lost. */
+static void clear_histograms(struct probes *p)
+{
+    int fd = bpf_map__fd(p->rmw->maps.endpoints);
+    struct ros2ebpf_endpoint_key k, next;
+    void *pk = NULL;
+    int n = 0;
+    while (bpf_map_get_next_key(fd, pk, &next) == 0) {
+        k = next;
+        pk = &k;
+        struct ros2ebpf_endpoint_stats st;
+        if (bpf_map_lookup_elem(fd, &k, &st))
+            continue;
+        st.period_sum_ns = 0;
+        memset(st.hist, 0, sizeof(st.hist));
+        if (bpf_map_update_elem(fd, &k, &st, BPF_EXIST) == 0)
+            n++;
+    }
+    log_info("histogram bounds changed: histograms of %d endpoints restarted from zero", n);
+}
+
 int probes_write_config(struct probes *p, const struct config *cfg)
 {
     struct ros2ebpf_config c = { 0 };
@@ -540,10 +563,17 @@ int probes_write_config(struct probes *p, const struct config *cfg)
     offsets_apply(off, &c);
     c.default_flags = cfg->seq_gap_all ? ROS2EBPF_F_SEQ_GAP : 0;
     __u32 zero = 0;
+    /* what the pinned counts were recorded under: the running config, or that of a previous daemon */
+    struct ros2ebpf_config old = { 0 };
+    int had_old = bpf_map__lookup_elem(p->rmw->maps.config, &zero, sizeof(zero), &old, sizeof(old), 0) == 0 && old.abi;
     int rc = bpf_map__update_elem(p->rmw->maps.config, &zero, sizeof(zero), &c, sizeof(c), BPF_ANY);
-    if (rc)
+    if (rc) {
         log_error("writing config map: %s", strerror(-rc));
-    return rc;
+        return rc;
+    }
+    if (had_old && (old.nbuckets != c.nbuckets || memcmp(old.bounds_ns, c.bounds_ns, sizeof(c.bounds_ns))))
+        clear_histograms(p);
+    return 0;
 }
 
 static __u32 flags_for_name(const struct config *cfg, const char *name)

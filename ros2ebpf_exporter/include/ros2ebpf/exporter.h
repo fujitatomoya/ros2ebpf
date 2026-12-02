@@ -57,7 +57,8 @@ struct ros2ebpf_maps {
 };
 
 /* Opens <pin_root>/<name> for every map. Returns 0, or -errno of the first
- * mandatory map that could not be opened (udp_drops is optional). */
+ * mandatory map that could not be opened (udp_drops is optional);
+ * -EPROTO, with a message on stderr, when a map has another layout than maps.h (ROS2EBPF_MAP_ABI). */
 int  ros2ebpf_maps_open(struct ros2ebpf_maps *m, const char *pin_root);
 void ros2ebpf_maps_close(struct ros2ebpf_maps *m);
 

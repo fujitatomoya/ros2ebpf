@@ -290,6 +290,43 @@ function end_to_end () {
         echo "FAIL curses monitor under a pty (exit $tty_rc)"; sed 's/\x1b\[[0-9;?]*[A-Za-z]//g' /tmp/monitor.tty | tail -20; fail=1
     fi
 
+    # histogram bounds: the counts recorded under other bounds must not survive a change, neither on
+    # reload nor on restart; a reload without a change keeps them. The talker publishes at 1 Hz.
+    hcount() { val 'ros2_rmw_publish_period_seconds_count{host="e2e",domain_id="'${ROS_DOMAIN_ID}'",comm="talker",topic="/chatter"}'; }
+    pcount() { val 'ros2_rmw_publish_total{host="e2e",domain_id="'${ROS_DOMAIN_ID}'",comm="talker",topic="/chatter"}'; }
+    local ctl="./install/bin/ros2ebpf-ctl -s /tmp/r2e.sock" h1 h2 p1 p2
+    sleep 8
+    h1=$(hcount); $ctl reload > /dev/null; h2=$(hcount)
+    if [ -n "$h2" ] && [ "${h1:-0}" -ge 6 ] && [ "$h2" -ge "$h1" ]; then echo "PASS reload without a change keeps the histogram ($h1 -> $h2)"; else echo "FAIL reload without a change ($h1 -> $h2)"; fail=1; fi
+    h1=$(hcount); p1=$(pcount)
+    echo 'histogram_buckets_seconds: [0.5, 2]' >> /tmp/ci.yaml
+    $ctl reload > /dev/null; h2=$(hcount); p2=$(pcount)
+    if [ -n "$h2" ] && [ "$h2" -le 2 ] && [ "$p2" -ge "$p1" ]; then echo "PASS reload with other bounds restarts the histogram ($h1 -> $h2), counter goes on ($p1 -> $p2)"; else echo "FAIL reload with other bounds (histogram $h1 -> $h2, counter $p1 -> $p2)"; fail=1; fi
+    sleep 8
+    h1=$(hcount); p1=$(pcount)
+    stop_daemon
+    sed -i 's/^histogram_buckets_seconds:.*/histogram_buckets_seconds: [0.7, 3]/' /tmp/ci.yaml
+    start_daemon; h2=$(hcount); p2=$(pcount)
+    if [ -n "$h2" ] && [ "${h1:-0}" -ge 6 ] && [ "$h2" -le 4 ] && [ "$p2" -ge "$p1" ]; then echo "PASS restart with other bounds restarts the histogram ($h1 -> $h2), counter goes on ($p1 -> $p2)"; else echo "FAIL restart with other bounds (histogram $h1 -> $h2, counter $p1 -> $p2)"; fail=1; fi
+
+    # external exporter: reads maps of its own ABI, refuses others before any lookup
+    local exporter=./install/bin/ros2ebpf-exporter out
+    if $exporter --once --pin-root /sys/fs/bpf/ros2ebpf-ci | grep -q 'topic="/chatter"'; then echo "PASS external exporter reads the maps"; else echo "FAIL external exporter"; fail=1; fi
+    mkdir -p /sys/fs/bpf/ros2ebpf-ci-abi
+    local size
+    size=$(bpftool -j map show pinned /sys/fs/bpf/ros2ebpf-ci/config | sed -n 's/.*"bytes_value":\([0-9]*\).*/\1/p')
+    # config of ABI 1: 160 bytes; then the size of today with another ABI number in the first field
+    bpftool map create /sys/fs/bpf/ros2ebpf-ci-abi/config type array key 4 value 160 entries 1 name cfg
+    if out=$($exporter --once --pin-root /sys/fs/bpf/ros2ebpf-ci-abi 2>&1); then echo "FAIL exporter accepted a map of another size"; fail=1
+    elif echo "$out" | grep -q 'key/value size 4/160'; then echo "PASS exporter refuses a map of another size"; else echo "FAIL exporter, other size: $out"; fail=1; fi
+    rm -f /sys/fs/bpf/ros2ebpf-ci-abi/config
+    bpftool map create /sys/fs/bpf/ros2ebpf-ci-abi/config type array key 4 value "$size" entries 1 name cfg
+    # shellcheck disable=SC2046  # one argument per byte
+    bpftool map update pinned /sys/fs/bpf/ros2ebpf-ci-abi/config key 0 0 0 0 value 99 $(yes 0 | head -$((size - 1)))
+    if out=$($exporter --once --pin-root /sys/fs/bpf/ros2ebpf-ci-abi 2>&1); then echo "FAIL exporter accepted a map of another ABI"; fail=1
+    elif echo "$out" | grep -q 'map ABI 99'; then echo "PASS exporter refuses a map of another ABI"; else echo "FAIL exporter, other ABI: $out"; fail=1; fi
+    rm -f /sys/fs/bpf/ros2ebpf-ci-abi/config; rmdir /sys/fs/bpf/ros2ebpf-ci-abi
+
     stop_daemon
     # only the processes started here: the container shares the host pid namespace
     kill ${DEMO_PIDS} 2>/dev/null || true
