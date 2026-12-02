@@ -36,6 +36,11 @@ Assertions on `ros2ebpf-ctl metrics`:
 - counters survive `ros2 ebpf stop` + `ros2 ebpf start` (pinned maps);
 - `ros2 ebpf status` and `ros2 ebpf top --once` (mainline ros2cli) against the daemon.
 
+`pid_namespaces`, the next step of the script, runs nodes in another pid namespace than the daemon's (made with `unshare`, one domain per node):
+
+- daemon in the container's namespace, talker and listener in a child namespace (a container seen from its host): both counted, `ros2_process_info` has the daemon's number of the pid, and the exit is swept;
+- daemon in a nested namespace (a WSL2 distro, a kind node): a talker in the same namespace and one in a child of it are counted, one outside is not, and no pid stays unresolved.
+
 Last verified run (kernel 7.0 host, ros2dev:rolling container, mainline source):
 
 ```
