@@ -26,6 +26,26 @@ jobs:
         run: |
           ./scripts/github_workflows.sh
 
+  arm64:
+    # The same script on an aarch64 kernel: BPF objects through the arm64 verifier, uprobes on the
+    # arm64 librmw_implementation.so, the aarch64 offset rows against mainline, and the end-to-end
+    # test. ros2dev is amd64 only, so the job runs in ros:<distro>-ros-base and installs the build
+    # dependencies with rosdep (ROS2EBPF_CI_ROSDEP=1).
+    name: arm64 rolling source build (same as above, on an aarch64 runner)
+    runs-on: ubuntu-24.04-arm
+    container:
+      image: ros:rolling-ros-base
+      options: --privileged --pid=host
+    env:
+      ROS2EBPF_CI_ROSDEP: 1
+    steps:
+      - name: Check out repository code
+        uses: actions/checkout@v7
+      - name: Build and test with ROS rolling on aarch64
+        shell: bash
+        run: |
+          ./scripts/github_workflows.sh
+
   deploy-lint:
     name: deploy manifests
     runs-on: ubuntu-24.04
