@@ -227,10 +227,14 @@ int identity_map_clear(int fd, size_t key_size)
 
 int identity_reset(struct identity *id, int *processes)
 {
-    int n = identity_map_clear(id->endpoints_fd, sizeof(struct ros2ebpf_endpoint_key));
+    /* endpoints last: the probes create the info, the seen_pids entry and the event that makes the
+     * daemon resolve the pid only when the endpoint is not in `endpoints`. Cleared first, a call
+     * during the reset put the endpoint back, and what was cleared after it never came back: the
+     * endpoint (no info) or the process (not resolved) stayed out of the metrics. */
     identity_map_clear(id->info_fd, sizeof(struct ros2ebpf_endpoint_key));
     int p = identity_map_clear(id->processes_fd, sizeof(__u32));
     identity_map_clear(id->seen_fd, sizeof(__u32));
+    int n = identity_map_clear(id->endpoints_fd, sizeof(struct ros2ebpf_endpoint_key));
     if (processes)
         *processes = p < 0 ? 0 : p;
     return n < 0 ? 0 : n;
