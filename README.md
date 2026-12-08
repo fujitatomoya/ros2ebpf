@@ -2,6 +2,8 @@
 
 **ROS 2 full observability statistics empowered by eBPF.**
 
+See the [overview slide deck](https://raw.githack.com/fujitatomoya/ros2ebpf/rolling/docs/overview.html) ([PDF](docs/overview.pdf), [source](docs/overview.md)) for an introduction.
+
 `ros2ebpf` gives you publish / take / service-call rates, drop indicators and per-process identity for every ROS 2 process on a host, **without touching, rebuilding or restarting the nodes**.
 A small daemon (`ros2ebpfd`) attaches eBPF uprobes to the shipped `librmw_implementation.so`, aggregates in kernel maps, and serves Prometheus metrics.
 It runs on demand: `ros2 ebpf start` when you want to look at a robot, `ros2 ebpf stop` when you are done, the same way `ros2 daemon` is started by request.
@@ -243,6 +245,7 @@ docker rm -f prometheus grafana       # on the host
 
 ## Documentation
 
+- [docs/overview.md](docs/overview.md): the overview slide deck, as [slides](https://raw.githack.com/fujitatomoya/ros2ebpf/rolling/docs/overview.html) or [PDF](docs/overview.pdf).
 - [docs/configuration.md](docs/configuration.md): every key of `config.yaml`, `expectations.yaml` (expected rates per robot) and `fleet.yaml` (hosts per robot for the CLI).
 - [docs/cli.md](docs/cli.md): every `ros2 ebpf` verb, `ros2ebpf-ctl` for hosts without ROS, and day-2 operations (reconfigure, reload, reset counters).
 - [docs/metrics.md](docs/metrics.md): every series and label, with example queries.

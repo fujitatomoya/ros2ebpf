@@ -1,0 +1,98 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1240 540" font-family="'Helvetica Neue', Arial, 'Liberation Sans', sans-serif">
+  <title>ros2ebpf on one host: process, kernel, daemon</title>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#444"/>
+    </marker>
+    <marker id="arrow-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#c0392b"/>
+    </marker>
+  </defs>
+  <rect width="1240" height="540" fill="#ffffff"/>
+
+  <!-- ROS 2 process -->
+  <rect x="178" y="8" width="884" height="118" rx="10" fill="#eef5ff" stroke="#4a7fd0" stroke-width="2"/>
+  <text x="194" y="33" font-size="18" font-weight="bold" fill="#234a8a">ROS 2 process (unmodified: rclcpp, rclpy, rclrs …)</text>
+  <g font-size="17" text-anchor="middle" fill="#1b1b1b">
+    <rect x="194" y="44" width="150" height="70" rx="8" fill="#ffffff" stroke="#4a7fd0" stroke-width="1.5"/>
+    <text x="269" y="85">ROS 2 node</text>
+    <rect x="366" y="44" width="150" height="70" rx="8" fill="#ffffff" stroke="#4a7fd0" stroke-width="1.5"/>
+    <text x="441" y="85">librcl.so</text>
+    <rect x="538" y="44" width="300" height="70" rx="8" fill="#cfe1ff" stroke="#234a8a" stroke-width="2.5"/>
+    <text x="688" y="74" font-weight="bold">librmw_implementation.so</text>
+    <text x="688" y="98" font-size="14.5">the rmw shim: every rmw_* symbol</text>
+    <rect x="860" y="44" width="186" height="70" rx="8" fill="#ffffff" stroke="#4a7fd0" stroke-width="1.5"/>
+    <text x="953" y="74">vendor rmw</text>
+    <text x="953" y="98" font-size="14.5">Fast DDS, Cyclone …</text>
+  </g>
+  <g stroke="#444" stroke-width="2" fill="none" marker-end="url(#arrow)">
+    <line x1="344" y1="79" x2="364" y2="79"/>
+    <line x1="516" y1="79" x2="536" y2="79"/>
+    <line x1="838" y1="79" x2="858" y2="79"/>
+  </g>
+
+  <!-- trap -->
+  <path d="M 688 114 L 688 148 L 330 148 L 330 200" stroke="#c0392b" stroke-width="2" stroke-dasharray="7 5" fill="none" marker-end="url(#arrow-red)"/>
+  <text x="509" y="142" font-size="15" text-anchor="middle" fill="#c0392b">breakpoint trap on function entry / return</text>
+
+  <!-- kernel -->
+  <rect x="178" y="164" width="884" height="150" rx="10" fill="#fff4e5" stroke="#e08a1e" stroke-width="2"/>
+  <text x="194" y="189" font-size="18" font-weight="bold" fill="#8a5200">Linux kernel</text>
+  <g text-anchor="middle" fill="#1b1b1b">
+    <rect x="194" y="202" width="272" height="98" rx="8" fill="#ffffff" stroke="#e08a1e" stroke-width="1.5"/>
+    <text x="330" y="231" font-size="17" font-weight="bold">uprobes / uretprobes</text>
+    <text x="330" y="257" font-size="14.5">rmw_publish, rmw_take_with_info,</text>
+    <text x="330" y="279" font-size="14.5">rmw_send_request, rmw_destroy_* …</text>
+    <rect x="484" y="202" width="272" height="98" rx="8" fill="#ffffff" stroke="#e08a1e" stroke-width="1.5"/>
+    <text x="620" y="231" font-size="17" font-weight="bold">BPF programs</text>
+    <text x="620" y="257" font-size="14.5">hash lookup + atomic add per call</text>
+    <text x="620" y="279" font-size="14.5">name read once per handle</text>
+    <rect x="774" y="202" width="272" height="98" rx="8" fill="#ffffff" stroke="#e08a1e" stroke-width="1.5"/>
+    <text x="910" y="231" font-size="17" font-weight="bold">BPF maps</text>
+    <text x="910" y="257" font-size="14.5">pinned in /sys/fs/bpf/ros2ebpf</text>
+    <text x="910" y="279" font-size="14.5">counters survive daemon restarts</text>
+  </g>
+  <g stroke="#444" stroke-width="2" fill="none" marker-end="url(#arrow)">
+    <line x1="466" y1="251" x2="482" y2="251"/>
+    <line x1="756" y1="251" x2="772" y2="251"/>
+    <line x1="620" y1="300" x2="620" y2="398"/>
+    <line x1="910" y1="300" x2="910" y2="398"/>
+  </g>
+  <text x="630" y="343" font-size="15" fill="#333">new pid (ring buffer)</text>
+  <text x="920" y="343" font-size="15" fill="#333">read at scrape time</text>
+
+  <!-- daemon -->
+  <rect x="178" y="360" width="884" height="172" rx="10" fill="#edf8ee" stroke="#3f9b4b" stroke-width="2"/>
+  <text x="194" y="385" font-size="18" font-weight="bold" fill="#1f6b2a">ros2ebpfd (one per host, on demand, not a ROS node)</text>
+  <g text-anchor="middle" fill="#1b1b1b">
+    <rect x="194" y="400" width="272" height="118" rx="8" fill="#ffffff" stroke="#3f9b4b" stroke-width="1.5"/>
+    <text x="330" y="436" font-size="17" font-weight="bold">control socket</text>
+    <text x="330" y="464" font-size="14.5">/run/ros2ebpf/control.sock</text>
+    <text x="330" y="488" font-size="14.5">JSON-RPC</text>
+    <rect x="484" y="400" width="272" height="118" rx="8" fill="#ffffff" stroke="#3f9b4b" stroke-width="1.5"/>
+    <text x="620" y="436" font-size="17" font-weight="bold">identity resolver</text>
+    <text x="620" y="464" font-size="14.5">/proc/&lt;pid&gt;/{comm,environ,cgroup}</text>
+    <text x="620" y="488" font-size="14.5">once per process</text>
+    <rect x="774" y="400" width="272" height="118" rx="8" fill="#ffffff" stroke="#3f9b4b" stroke-width="1.5"/>
+    <text x="910" y="436" font-size="17" font-weight="bold">exporter library</text>
+    <text x="910" y="464" font-size="14.5">maps + identity → Prometheus text</text>
+    <text x="910" y="488" font-size="14.5">no rate computed in the daemon</text>
+  </g>
+  <g stroke="#444" stroke-width="2" fill="none" marker-end="url(#arrow)">
+    <line x1="756" y1="459" x2="772" y2="459"/>
+    <line x1="156" y1="459" x2="192" y2="459"/>
+    <line x1="1046" y1="459" x2="1082" y2="459"/>
+  </g>
+
+  <!-- outside -->
+  <g text-anchor="middle" fill="#1b1b1b">
+    <rect x="6" y="400" width="150" height="118" rx="8" fill="#f4f4f4" stroke="#666" stroke-width="1.5"/>
+    <text x="81" y="436" font-size="17" font-weight="bold">ros2 ebpf CLI</text>
+    <text x="81" y="464" font-size="14">start, stop, status,</text>
+    <text x="81" y="488" font-size="14">top, monitor, doctor</text>
+    <rect x="1084" y="400" width="150" height="118" rx="8" fill="#f4f4f4" stroke="#666" stroke-width="1.5"/>
+    <text x="1159" y="436" font-size="17" font-weight="bold">Prometheus</text>
+    <text x="1159" y="464" font-size="14">GET :9477/metrics</text>
+    <text x="1159" y="488" font-size="14">rate(), alerts</text>
+  </g>
+</svg>

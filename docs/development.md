@@ -114,6 +114,17 @@ Run it after editing rules or dashboards and commit the result; the `deploy-lint
 Markdown prose is written one sentence per line (#11): wrapped lines are joined, every sentence gets its own line, and lists, tables and code blocks keep their structure.
 Diffs then show the sentence that changed instead of a rewrapped paragraph.
 
+The overview slide deck is [overview.md](overview.md), a [Marp](https://marp.app/) presentation, committed together with its rendered `overview.html` and `overview.pdf`.
+After editing it, render both from the repository root and commit all three files:
+
+```bash
+marp() { docker run --rm --init -v "$PWD/docs:/home/marp/app" -e MARP_USER="$(id -u):$(id -g)" marpteam/marp-cli:latest "$@"; }
+marp overview.md --html -o overview.html
+marp overview.md --html --allow-local-files --pdf -o overview.pdf
+```
+
+The HTML loads `docs/images/` by relative path, so it is opened from a checkout, or through `raw.githack.com` as the link of the README does.
+
 ## Branches
 
 `rolling` is the default and development branch; pull requests target it.
