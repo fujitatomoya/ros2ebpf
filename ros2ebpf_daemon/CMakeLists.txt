@@ -60,7 +60,7 @@ add_custom_target(bpf_skeletons DEPENDS ${SKELETONS})
 
 # ---- daemon ---------------------------------------------------------------
 add_executable(ros2ebpfd
-  src/main.c src/config.c src/offsets.c src/probes.c src/identity.c src/udpmap.c src/control.c)
+  src/main.c src/config.c src/log.c src/offsets.c src/probes.c src/identity.c src/udpmap.c src/control.c)
 add_dependencies(ros2ebpfd bpf_skeletons)
 target_include_directories(ros2ebpfd PRIVATE ${GEN_DIR} src)
 target_compile_definitions(ros2ebpfd PRIVATE ROS2EBPFD_VERSION="${PROJECT_VERSION}")
@@ -74,11 +74,17 @@ target_link_libraries(ros2ebpf-ctl PRIVATE PkgConfig::JSONC)
 option(BUILD_TESTING "Build daemon unit tests" ON)
 if(BUILD_TESTING)
   find_package(ament_cmake_test REQUIRED)
-  add_executable(test_config test/test_config.c src/config.c src/offsets.c)
+  add_executable(test_config test/test_config.c src/config.c src/log.c src/offsets.c)
   target_include_directories(test_config PRIVATE src ${EXPORTER_INCLUDE})
   target_link_libraries(test_config PRIVATE PkgConfig::YAML)
   ament_add_test(test_config
     COMMAND "$<TARGET_FILE:test_config>" ${CMAKE_CURRENT_SOURCE_DIR}/test
+    GENERATE_RESULT_FOR_RETURN_CODE_ZERO)
+  # the log sinks against a datagram socket of its own: no journald, no root
+  add_executable(test_log test/test_log.c src/log.c)
+  target_include_directories(test_log PRIVATE src)
+  ament_add_test(test_log
+    COMMAND "$<TARGET_FILE:test_log>"
     GENERATE_RESULT_FOR_RETURN_CODE_ZERO)
 endif()
 

@@ -94,12 +94,9 @@ static int libbpf_print(enum libbpf_print_level level, const char *fmt, va_list 
     size_t l = strlen(buf);
     if (l && buf[l - 1] == '\n')
         buf[l - 1] = '\0';
-    if (level == LIBBPF_WARN)
-        log_warn("libbpf: %s", buf);
-    else if (level == LIBBPF_INFO)
-        log_info("libbpf: %s", buf);
-    else
-        log_debug("libbpf: %s", buf);
+    /* its own ROS2EBPF_COMPONENT in the journal: `journalctl -t ros2ebpfd ROS2EBPF_COMPONENT=libbpf` */
+    LOGC(level == LIBBPF_WARN ? LOG_WARN : level == LIBBPF_INFO ? LOG_INFO : LOG_DEBUG, "libbpf",
+         "libbpf: %s", buf);
     return 0;
 }
 

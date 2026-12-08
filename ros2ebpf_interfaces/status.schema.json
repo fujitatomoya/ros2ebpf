@@ -63,6 +63,21 @@
       }
     },
     "control": {"type": "object", "properties": {"socket": {"type": "string"}, "http": {"type": "string"}}},
+    "log": {
+      "type": "object",
+      "description": "where the daemon log goes; absent from a ros2ebpfd without the journal sink",
+      "properties": {
+        "level": {"enum": ["error", "warn", "info", "debug"]},
+        "sink": {"enum": ["auto", "stderr", "journal", "both"], "description": "log_sink of config.yaml"},
+        "targets": {
+          "type": "array",
+          "items": {"enum": ["stderr", "journal"]},
+          "description": "what the sink resolved to: the journal is left out when its socket cannot be reached"
+        },
+        "journal_identifier": {"type": "string", "description": "SYSLOG_IDENTIFIER of the records: journalctl -t <this>"},
+        "journal_dropped": {"type": "integer", "description": "records the journal did not take, written to stderr instead"}
+      }
+    },
     "maps": {
       "type": "object",
       "properties": {

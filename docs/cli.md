@@ -27,6 +27,7 @@ Every verb works locally through `/run/ros2ebpf/control.sock`, or against other 
 ## `start` and privileges
 
 `ros2 ebpf start` runs the daemon with `-c /etc/ros2ebpf/config.yaml` unless `-c FILE` says otherwise, detached, with its output in `~/.ros/log/ros2ebpfd.log`.
+The same lines go to the systemd journal when the host has one (`journalctl -t ros2ebpfd`, see [configuration.md](configuration.md#the-daemon-log-stderr-and-the-systemd-journal)); the summary that `start` prints ends with where the log is.
 In the development container everything is root and nothing more is needed.
 On a host where the CLI is not root, `ros2 ebpf start` runs the daemon through `sudo -n` (`sudo -v` once, or a NOPASSWD sudoers line for `ros2ebpfd`) and the daemon hands its control socket to that user, or to the `ros2ebpf` group when it exists (`sudo groupadd -f ros2ebpf && sudo usermod -aG ros2ebpf "$USER"` lets a whole team talk to it).
 `--log-level debug --log-file FILE` select the verbosity and where the output goes; `--no-sudo` when the binary already has the capabilities (`CAP_BPF CAP_PERFMON CAP_SYS_PTRACE`, plus `CAP_SYS_RESOURCE`).
@@ -36,6 +37,7 @@ To run in the foreground instead: `ros2ebpfd -c /etc/ros2ebpf/config.yaml --log-
 Expected log lines of a healthy start (one shim, every family enabled):
 
 ```
+I log: sink=auto -> stderr, journal (journalctl -t ros2ebpfd)
 I ros2ebpfd 0.1.0 starting: host=main machine_id=… distro=ubuntu-26.04 arch=x86_64 kernel=7.0.0-…
 I shim <workspace>/install/rmw_implementation/lib/librmw_implementation.so: distro=rolling arch=x86_64 dev=… ino=… (config)
 I probe family publish enabled: 2/2 links
@@ -60,6 +62,7 @@ ros2 ebpf reset                                      # counters restart from zer
 ```
 
 Debug logging at runtime: `ros2 ebpf config set log_level debug`.
+Where the log goes: `ros2 ebpf config set log_sink journal` (`auto`, `stderr`, `journal`, `both`); `ros2 ebpf status -v` shows the level and the places in use.
 
 ## Hosts without ROS: `ros2ebpf-ctl`
 

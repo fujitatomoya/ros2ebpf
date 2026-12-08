@@ -15,6 +15,7 @@
 import json
 import sys
 
+from ros2ebpf import daemon
 from ros2ebpf.api import ConnectError
 from ros2ebpf.api import format_table
 from ros2ebpf.api import resolve_targets
@@ -117,6 +118,11 @@ class StatusVerb(VerbExtension):
                       f'{"   (maps recreated at start)" if r.get("maps_recreated_at_start") else ""}')
                 print(f'  control: {r.get("control", {}).get("socket")}'
                       f'  http: {r.get("control", {}).get("http") or "-"}')
+                lg = r.get('log') or {}
+                if lg:
+                    dropped = lg.get('journal_dropped') or 0
+                    print(f'  log: level {lg.get("level")}, sink {lg.get("sink")} -> {daemon.log_places(r)}'
+                          f'{f", {dropped} record(s) not taken by the journal" if dropped else ""}')
                 ex = r.get('exporter', {})
                 print(f'  exporter: {ex.get("mode")} on {ex.get("listen")}, {ex.get("scrapes")} scrapes, '
                       f'last {ex.get("last_scrape_duration_seconds", 0) * 1000:.1f} ms, '

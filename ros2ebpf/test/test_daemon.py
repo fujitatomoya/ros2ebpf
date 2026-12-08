@@ -59,6 +59,9 @@ FAKE_DAEMON = textwrap.dedent('''\
             if req['method'] == 'status':
                 result = {'pid': os.getpid(), 'healthy': True, 'probes_attached': 16,
                           'probes_expected': 16, 'shims': [{'path': '/x'}], 'offset_table': 'rolling/x86_64'}
+                if 'log_sink: both' in cfg:        # as the real one does with a journal to write to
+                    result['log'] = {'level': 'info', 'sink': 'both', 'targets': ['stderr', 'journal'],
+                                     'journal_identifier': 'ros2ebpfd', 'journal_dropped': 0}
             elif req['method'] == 'stop':
                 result = {'message': 'stopping'}
                 stop = True
@@ -148,6 +151,14 @@ def test_wait_ready_timeout(fake):
     assert daemon.tail('/nonexistent/log') == ''
 
 
+def test_log_places():
+    assert daemon.log_places({}, '/l/ros2ebpfd.log') == '/l/ros2ebpfd.log'       # a daemon without `log`
+    assert daemon.log_places({'log': {'targets': ['stderr']}}) == 'stderr'
+    both = {'log': {'targets': ['stderr', 'journal'], 'journal_identifier': 'ros2ebpfd'}}
+    assert daemon.log_places(both, '/l/x.log') == '/l/x.log, journal (journalctl -t ros2ebpfd)'
+    assert daemon.log_places({'log': {'targets': ['journal']}}, '/l/x.log') == 'journal (journalctl -t ros2ebpfd)'
+
+
 def _start_args(fake, **kw):
     ns = argparse.Namespace(socket=fake.socket, config=fake.config, log_level=None,
                             log_file=fake.log, binary=fake.binary, timeout=10.0, no_sudo=True)
@@ -159,12 +170,22 @@ def test_start_and_stop_verbs(fake, capsys):
     assert StartVerb().main(args=_start_args(fake)) == 0
     out = capsys.readouterr().out
     assert 'ros2ebpfd started (pid' in out and '16/16 probe links' in out and fake.log in out
+    assert out.rstrip().endswith(f'log: {fake.log}')
     assert StartVerb().main(args=_start_args(fake)) == 0
     assert 'already running' in capsys.readouterr().out
     assert StopVerb().main(args=argparse.Namespace(socket=fake.socket, timeout=10.0)) == 0
     assert 'stopped' in capsys.readouterr().out
     assert StopVerb().main(args=argparse.Namespace(socket=fake.socket, timeout=10.0)) == 0
     assert 'not running' in capsys.readouterr().out
+
+
+def test_start_verb_reports_the_journal(fake, capsys):
+    with open(fake.config, 'a') as f:
+        f.write('log_sink: both\n')
+    assert StartVerb().main(args=_start_args(fake)) == 0
+    out = capsys.readouterr().out
+    assert out.rstrip().endswith(f'log: {fake.log}, journal (journalctl -t ros2ebpfd)')
+    assert StopVerb().main(args=argparse.Namespace(socket=fake.socket, timeout=10.0)) == 0
 
 
 def test_start_verb_errors(fake, capsys):

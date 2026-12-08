@@ -80,7 +80,7 @@ class StartVerb(VerbExtension):
         print(f"ros2ebpfd started (pid {st.get('pid')}): "
               f"{st.get('probes_attached')}/{st.get('probes_expected')} probe links, "
               f"{len(st.get('shims') or [])} shim(s), offset table {st.get('offset_table') or '-'}, "
-              f"{'healthy' if healthy else 'NOT healthy'}; log: {log_file}")
+              f"{'healthy' if healthy else 'NOT healthy'}; log: {daemon.log_places(st, log_file)}")
         if not healthy:
             print("hint: 'ros2 ebpf status -v' shows what is missing (no shim found yet?)",
                   file=sys.stderr)
