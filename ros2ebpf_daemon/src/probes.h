@@ -13,6 +13,9 @@ int family_from_name(const char *s);
 
 #define MAX_SHIMS 64
 
+/* include/linux/proc_ns.h: inode of the initial pid namespace */
+#define PROC_PID_INIT_INO 0xEFFFFFFCU
+
 /* One librmw_implementation.so the uprobes are (to be) attached to. The kernel
  * keys uprobes by inode, so (dev, ino) identifies a shim across containers. */
 struct shim {
@@ -46,6 +49,8 @@ struct probes {
     struct fam_links cleanup;                /* rmw_destroy_* uprobes, per shim */
     struct bpf_link *exit_link;              /* tp_btf sched_process_exit */
     int wiped;                               /* pinned maps were recreated at startup */
+    unsigned long long pidns_ino;            /* inode of our pid namespace, 0 if unknown */
+    int pidns_initial;                       /* it is the initial one: the BPF programs translate no pid */
     struct { dev_t dev; ino_t ino; } rejected[MAX_SHIMS];   /* discovered shims of another ROS 2 distro: logged once */
     int n_rejected;
 };

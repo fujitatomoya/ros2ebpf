@@ -25,6 +25,7 @@ from ros2ebpf.verb.config import get_path
 from ros2ebpf.verb.config import set_path
 from ros2ebpf.verb.doctor import elf_dynamic_symbols
 from ros2ebpf.verb.doctor import in_host_pid_namespace
+from ros2ebpf.verb.doctor import pid_namespace_result
 from ros2ebpf.verb.doctor import REQUIRED_SYMBOLS
 from ros2ebpf.verb.doctor import self_metric
 from ros2ebpf.verb.status import StatusVerb
@@ -118,6 +119,13 @@ def test_in_host_pid_namespace(tmp_path):
     assert in_host_pid_namespace(str(f)) is False          # a regular file never has the init namespace inode
     assert in_host_pid_namespace(str(tmp_path / 'missing')) is None
     assert in_host_pid_namespace() in (True, False)        # /proc/self/ns/pid is always readable on Linux
+
+
+def test_pid_namespace_result():
+    assert pid_namespace_result(True, 'ros2ebpfd') == ('PASS', 'pid namespace of ros2ebpfd', 'initial')
+    level, what, detail = pid_namespace_result(False, 'this shell')
+    assert (level, what) == ('WARN', 'pid namespace of this shell') and '--pid host' in detail
+    assert pid_namespace_result(None, 'this shell')[0] == 'WARN'
 
 
 def test_self_metric():

@@ -131,4 +131,4 @@ There are no release branches yet: the first one is created when the packages ar
   The runner kernel is Ubuntu 24.04's, as on the x86_64 runners.
 - `deploy-lint`: `deploy/k8s/sync.sh` must leave no diff, then validation of everything under `deploy/` (promtool on both Prometheus configs and the rules, amtool, kustomize, alloy fmt) and a build of the DaemonSet image (`docker/Dockerfile`).
 
-When a release branch is created, its workflow is a copy of the `rolling` job with the distro's `ros2dev` image, as in the other `fujitatomoya` repositories.
+When a release branch is created, its workflow is a copy of the `rolling` job with the distro's `ros2dev` image, as in the other `fujitatomoya` repositories, and of the `arm64` job with `ros:<distro>-ros-base`.

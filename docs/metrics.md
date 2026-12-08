@@ -18,6 +18,23 @@ The daemon never computes a rate; use `rate()` / `increase()` server-side.
 | `le` | histogram buckets | `histogram_buckets_seconds` |
 
 Endpoints that share a label set are summed (two publishers of `/tf` in one process; two `talker` processes).
+
+Series per label set: one for a counter, and for `ros2_rmw_publish_period_seconds` one per bound plus `+Inf`, `_sum` and `_count`, 34 with the default 31 bounds.
+A host with 500 publishers exports about 17 000 histogram series; where that is too much for the link or for the central Prometheus, shorten `histogram_buckets_seconds`, or drop the buckets at the collector and keep the mean (`_sum / _count`):
+
+```alloy
+// deploy/alloy/config.alloy: prometheus.scrape then forwards to prometheus.relabel.ros2ebpf.receiver
+prometheus.relabel "ros2ebpf" {
+  forward_to = [prometheus.remote_write.central.receiver]
+  rule {
+    source_labels = ["__name__"]
+    regex         = "ros2_rmw_publish_period_seconds_bucket"
+    action        = "drop"
+  }
+}
+```
+
+The heatmap and the p50 / p99 panels of the "ROS 2 host" dashboard need the buckets.
 Join process facts with `... * on (host, comm, domain_id) group_left (pid, container) ros2_process_info` when needed.
 
 ## Endpoint metrics
@@ -91,7 +108,10 @@ sum by (robot, topic) (rate(ros2_rmw_take_total[1m]))
 histogram_quantile(0.99, sum by (le) (rate(ros2_rmw_publish_period_seconds_bucket{robot="amr-07",topic="/imu/data"}[5m])))
 # (resolved only to the buckets around the period: 2, 5, 10, 25 % steps around 10 ms, 100 ms and 1 s,
 #  ±2 % around the other default periods, see histogram_buckets_seconds in configuration.md;
-#  outside them it is interpolated in a wide bucket)
+#  outside them it is interpolated in a wide bucket. The default has no bound below 9.5 ms or above 5 s:
+#  for a topic faster than about 105 Hz every interval is in the first bucket and the quantile is a
+#  point between 0 and 9.5 ms whatever the rate, and slower than 5 s it is 5 s. Put bounds around
+#  the period of such a topic, or use the mean below.)
 
 # mean inter-publish interval, exact
 rate(ros2_rmw_publish_period_seconds_sum[5m]) / rate(ros2_rmw_publish_period_seconds_count[5m])

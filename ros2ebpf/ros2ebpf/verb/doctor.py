@@ -15,9 +15,10 @@
 """
 `ros2 ebpf doctor`: local preflight checks that need no running daemon.
 
-Reports what would fail at attach time: kernel version, BTF, bpffs, the pid
-namespace, capabilities, the shim(s) from config.yaml and their exported
-symbols, and whether the daemon and the exporter endpoint answer.
+Reports what would fail at attach time: kernel version, BTF, bpffs,
+capabilities, the shim(s) from config.yaml and their exported symbols, whether
+the daemon and the exporter endpoint answer, and the pid namespace (the
+daemon's when it answers, else this shell's).
 When the daemon answers, its own metrics are read as well: a daemon that sees
 endpoints but resolves no process identity cannot resolve the pids it sees through /proc.
 """
@@ -101,6 +102,20 @@ def in_host_pid_namespace(path='/proc/self/ns/pid'):
         return None
 
 
+def pid_namespace_result(initial, whose):
+    """(level, what, detail) for the pid namespace of `whose`; `initial` as in_host_pid_namespace()."""
+    what = f'pid namespace of {whose}'
+    if initial is None:
+        return 'WARN', what, '/proc/self/ns/pid unreadable'
+    if initial:
+        return 'PASS', what, 'initial'
+    return ('WARN', what,
+            'not the initial pid namespace: ros2ebpfd counts the processes of its own '
+            'pid namespace and its descendants only; in a container, run it with --pid host (hostPID: true) to '
+            'cover the host and its containers (expected in a WSL2 distro or a kind node, which are nested '
+            'namespaces: processes outside the distro or node are not counted)')
+
+
 def self_metric(body, name, **labels):
     """Value of the first `name` sample in a Prometheus exposition whose labels include `labels`."""
     for line in body.splitlines():
@@ -145,16 +160,6 @@ class DoctorVerb(VerbExtension):
             else 'missing: kernel built without CONFIG_DEBUG_INFO_BTF; CO-RE cannot work')
         rep('PASS' if bpffs_mounted() else 'FAIL', 'bpffs on /sys/fs/bpf',
             '' if bpffs_mounted() else 'mount -t bpf bpf /sys/fs/bpf')
-        ns = in_host_pid_namespace()
-        if ns is None:
-            rep('WARN', 'pid namespace', '/proc/self/ns/pid unreadable')
-        else:
-            rep('PASS' if ns else 'WARN', 'pid namespace',
-                'initial' if ns else 'not the initial pid namespace: ros2ebpfd counts the processes of its own '
-                'pid namespace and its descendants only; in a container, run it with --pid host (hostPID: true) to '
-                'cover the host and its containers (expected in a WSL2 distro or a kind node, which are nested '
-                'namespaces: processes outside the distro or node are not counted)')
-
         caps = effective_caps()
         if os.geteuid() == 0 or caps & (1 << CAP_SYS_ADMIN):
             rep('PASS', 'privileges', 'root / CAP_SYS_ADMIN')
@@ -204,6 +209,7 @@ class DoctorVerb(VerbExtension):
             rep('INFO', 'shim discovery', 'on: containers are found through /proc/<pid>/maps')
 
         sock = ((cfg.get('control') or {}).get('socket')) or args.socket or DEFAULT_SOCKET
+        st = {}
         try:
             c = UnixClient(sock)
             st = c.call('status')
@@ -238,6 +244,16 @@ class DoctorVerb(VerbExtension):
                 rep('INFO', 'exporter', 'external mode: check ros2ebpf-exporter separately')
         except ConnectError as e:
             rep('WARN', f'daemon at {sock}', f'{e}')
+
+        # The namespace that counts is the daemon's, which can differ from this shell's (the CLI in
+        # another container). Without a daemon (or with one that does not report it) this shell
+        # stands in: `ros2 ebpf start` would run the daemon here.
+        daemon_ns = st.get('pid_namespace')
+        if isinstance(daemon_ns, dict) and 'initial' in daemon_ns:
+            ns, whose = bool(daemon_ns['initial']), 'ros2ebpfd'
+        else:
+            ns, whose = in_host_pid_namespace(), 'this shell'
+        rep(*pid_namespace_result(ns, whose))
 
         fails = sum(1 for lvl, _, _ in results if lvl == 'FAIL')
         warns = sum(1 for lvl, _, _ in results if lvl == 'WARN')

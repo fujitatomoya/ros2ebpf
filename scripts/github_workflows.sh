@@ -302,6 +302,8 @@ function end_to_end () {
     # the CLI against the running daemon
     ROS2EBPF_SOCKET=/tmp/r2e.sock ros2 ebpf status
     ROS2EBPF_SOCKET=/tmp/r2e.sock ros2 ebpf top --once
+    # doctor reports the pid namespace of the daemon it reaches (`pid_namespace` of status), not its own
+    if ros2 ebpf doctor --config /tmp/ci.yaml | grep -q 'pid namespace of ros2ebpfd'; then echo "PASS doctor reports the pid namespace of the daemon"; else echo "FAIL doctor: no pid namespace of ros2ebpfd"; fail=1; fi
     # the TUI: one plain frame, then the real curses UI for a few seconds under a pseudo-terminal
     local frame
     frame=$(ROS2EBPF_SOCKET=/tmp/r2e.sock ros2 ebpf monitor --once --interval 2)
