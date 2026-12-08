@@ -22,6 +22,10 @@ Then:
 | counters for a one-shot client never appear | endpoint counters are deleted with the endpoint; look at the server side (`side="server"`) |
 | many `pid … exited: removed 0 endpoints` | normal: `rmw_destroy_*` already removed them at clean shutdown |
 | a node started before the daemon shows nothing | it is counted from its next `rmw_*` call: the uprobe lives on the library's inode, not on a process; a node that only publishes intra-process never calls `rmw_publish` |
+| the daemon is gone and so is its log (container removed or crashed) | the log is also in the journal of the host when the container has `-v /run/systemd/journal:/run/systemd/journal:ro`: `journalctl -t ros2ebpfd -b` ([configuration.md](configuration.md#the-daemon-log-stderr-and-the-systemd-journal)) |
+| `log: sink=auto -> stderr (no journal at /run/systemd/journal/socket: No such file or directory)` | no journal socket where the daemon runs: a container without the `/run/systemd/journal` mount, or a host without systemd; the log is on stderr only |
+| `journalctl -t ros2ebpfd` shows nothing | `ros2 ebpf status -v`: the `log:` line says where the log goes; reading the journal needs root or the `systemd-journal` / `adm` group; `log_sink: stderr` turns the journal off |
 
 Debug logging: `ros2 ebpf config set log_level debug` (or `--log-level debug` in the foreground).
+The log of the daemon: `~/.ros/log/ros2ebpfd.log` after `ros2 ebpf start`, and `journalctl -t ros2ebpfd` on a host with systemd (`-p warning` for warnings and errors only, `-f` to follow).
 The daemon's own health series (`ros2ebpf_probes_attached`, `ros2ebpf_*_failures_total`, …) are listed in [metrics.md](metrics.md), and the "ros2ebpf daemon health" Grafana dashboard plots them.

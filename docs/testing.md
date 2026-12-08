@@ -6,10 +6,11 @@
 |---|---|---|
 | `ros2ebpf_exporter/test/test_render.c` | rendering from an in-memory snapshot: aggregation by label set, exclusion tombstones, unresolved/unnamed endpoints, escaping, cumulative histogram with `+Inf`/`_sum`/`_count`, service sides, UDP attribution, expectations, process/host info, self-health, `robot`/`rmw` labels, `expectations.yaml` parser; actions: the `action` label from the five `_action` names, client and server sides, goals by `accepted`, results by `status` (zero series included), goal-duration histogram on its own bounds, feedback and status topics, raw service and topic series kept, a name that only looks like an action | `colcon test --packages-select ros2ebpf_exporter` |
 | `ros2ebpf_daemon/test/test_config.c` | full `config.yaml` parse, defaults, `seq_gap: all`, empty lists clearing defaults, invalid values, immutable-key diff, `action_duration_buckets_seconds`, offset table lookup (four offsets), distro-from-path, ELF symbol check | `colcon test --packages-select ros2ebpf_daemon` |
+| `ros2ebpf_daemon/test/test_log.c` | the log sinks against a datagram socket standing in for journald: the fields of a record, level to `PRIORITY`, a message of several lines, `log_sink` resolution (`auto` with and without a socket, `$JOURNAL_STREAM`, fallback to stderr), a journal that goes away and comes back, a journal that does not read (one bounded wait, lines kept on stderr and counted), a burst that journald reads late (nothing dropped) | same |
 | `ros2ebpf/test/test_api.py` | unix-socket JSON-RPC client against a fake daemon, transports from host specs, `fleet.yaml`, target resolution, table formatting, rate computation (aggregation, filters, tombstones) | `colcon test --packages-select ros2ebpf` (or `cd ros2ebpf && pytest`) |
 | `ros2ebpf/test/test_verbs.py` | config get/set on a file, value coercion, status table, ELF parser on libc and (if present) a real shim | same |
 | `ros2ebpf/test/test_monitor.py` | the `ros2 ebpf monitor` view model: rates and sparkline history, processes and health views, filter and sort, styles (gaps highlighted, idle dimmed, unhealthy red), `--once` output | same |
-| `ros2ebpf/test/test_daemon.py` | `ros2 ebpf start` / `stop`: command line (sudo or not), log file, spawn detached, wait for the socket, stop through the `stop` RPC, failure paths (exit before answering, timeout, missing binary / config), against a fake `ros2ebpfd` executable | same |
+| `ros2ebpf/test/test_daemon.py` | `ros2 ebpf start` / `stop`: command line (sudo or not), log file and journal in the summary, spawn detached, wait for the socket, stop through the `stop` RPC, failure paths (exit before answering, timeout, missing binary / config), against a fake `ros2ebpfd` executable | same |
 
 `colcon test --merge-install && colcon test-result --verbose` in the workspace (the C tests go through `ament_add_test`).
 The whole CI script, including the end-to-end test below, runs locally in the development container ([development.md](development.md), Build).
@@ -39,12 +40,22 @@ Assertions on `ros2ebpf-ctl metrics`:
 - changed `histogram_buckets_seconds`: histograms restart from zero on reload and on restart, the publish counter goes on; a reload without a change keeps them; the goal-duration histogram follows `action_duration_buckets_seconds` only (kept when the publish bounds change, restarted when its own do);
 - `ros2ebpf-exporter --once` reads the daemon's maps, and refuses a map of another size or ABI.
 
-`pid_namespaces`, the next step of the script, runs nodes in another pid namespace than the daemon's (made with `unshare`, one domain per node):
+`journal_sink`, the next step of the script, checks the daemon log with the default `log_sink: auto` (#19).
+The CI container has no journald, so a datagram socket at `/run/systemd/journal/socket` stands in for it and keeps every record it receives:
+
+- `ros2 ebpf start` and `ros2 ebpf status -v` say that the log is on stderr and in the journal;
+- the records carry `SYSLOG_IDENTIFIER=ros2ebpfd`, `PRIORITY`, `CODE_*` and the `ROS2EBPF_*` fields, one record per line that is on stderr;
+- `log_sink: journal` on reload: stderr gets nothing more;
+- the journal goes away: the next lines are on stderr and `journal_dropped` counts them.
+
+Where `/run/systemd/journal` is the one of the host (the development container of the README demo), the records go to the real journal and only the first item is checked.
+
+`pid_namespaces`, the last step of the script, runs nodes in another pid namespace than the daemon's (made with `unshare`, one domain per node):
 
 - daemon in the container's namespace, talker and listener in a child namespace (a container seen from its host): both counted, `ros2_process_info` has the daemon's number of the pid, and the exit is swept;
 - daemon in a nested namespace (a WSL2 distro, a kind node): a talker in the same namespace and one in a child of it are counted, one outside is not, and no pid stays unresolved.
 
-Last verified run (kernel 7.0 host, ros2dev:rolling container, mainline source), `end_to_end` and `pid_namespaces`:
+Last verified run (kernel 7.0 host, ros2dev:rolling container, mainline source), `end_to_end`, `journal_sink` and `pid_namespaces`:
 
 ```
 PASS talker publishes /chatter in domain 5
@@ -90,6 +101,14 @@ PASS external exporter reads the maps
 PASS exporter refuses a map of another size
 PASS exporter refuses a map of another ABI
 e2e: all checks passed
+PASS journal: 'ros2 ebpf start' says where the log is
+PASS journal: status: stderr and journal with log_sink auto
+PASS journal: 'ros2 ebpf status -v' shows the log line
+PASS journal: records carry SYSLOG_IDENTIFIER, PRIORITY, CODE_* and ROS2EBPF_* fields
+PASS journal: the same 16 lines are on stderr
+PASS journal: log_sink journal: the journal alone after a reload
+PASS journal: without the journal the lines go to stderr and are counted (1)
+journal: all checks passed
 PASS child namespace: talker counted
 PASS child namespace: listener counted
 PASS child namespace: pid is the daemon's (2792593, 3 inside)

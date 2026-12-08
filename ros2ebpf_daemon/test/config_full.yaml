@@ -30,4 +30,5 @@ control:
 expectations_file: /etc/ros2ebpf/exp.yaml
 pin_root: /sys/fs/bpf/test
 log_level: debug
+log_sink: journal
 unknown_key: ignored

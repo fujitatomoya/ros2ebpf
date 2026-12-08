@@ -57,3 +57,10 @@ control:
 expectations_file: /etc/ros2ebpf/expectations.yaml   # exported as ros2_topic_expected_*; optional
 pin_root: /sys/fs/bpf/ros2ebpf        # [restart] pinned maps; counters survive daemon restarts
 log_level: info                       # error | warn | info | debug
+# Where the log goes: stderr (the file of `ros2 ebpf start`, the container log), the systemd journal
+# (`journalctl -t ros2ebpfd`, kept when the container is gone), or both.
+#   auto     stderr, and the journal as well when /run/systemd/journal/socket is there (a container:
+#            mount /run/systemd/journal of the host); the journal alone under a systemd unit, whose
+#            stderr is the journal already
+#   stderr | journal | both
+log_sink: auto

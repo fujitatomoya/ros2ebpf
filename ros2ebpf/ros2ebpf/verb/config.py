@@ -46,6 +46,7 @@ KNOWN_KEYS = {
     'expectations_file': (str, ''),
     'pin_root': (str, '(restart)'),
     'log_level': (str, 'error|warn|info|debug'),
+    'log_sink': (str, 'auto|stderr|journal|both'),
 }
 
 

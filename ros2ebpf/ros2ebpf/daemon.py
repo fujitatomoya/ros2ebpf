@@ -182,6 +182,22 @@ def stop(socket_path=DEFAULT_SOCKET, timeout=10.0):
     return pid
 
 
+def log_places(st, log_file=None):
+    """
+    Where the log of the daemon with status ``st`` is: its stderr and / or the systemd journal.
+
+    ``log_file`` is the file its stderr was sent to, when this CLI started it.
+    """
+    log = st.get('log') or {}
+    targets = log.get('targets') or ['stderr']       # a daemon older than the journal sink
+    places = []
+    if 'stderr' in targets:
+        places.append(log_file or 'stderr')
+    if 'journal' in targets:
+        places.append(f"journal (journalctl -t {log.get('journal_identifier') or DAEMON_BINARY})")
+    return ', '.join(places)
+
+
 def tail(log_file, lines=20):
     """The last ``lines`` lines of ``log_file`` ('' if it cannot be read)."""
     try:

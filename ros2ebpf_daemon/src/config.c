@@ -47,6 +47,7 @@ void config_defaults(struct config *c)
     snprintf(c->expectations_file, sizeof(c->expectations_file), "/etc/ros2ebpf/expectations.yaml");
     snprintf(c->pin_root, sizeof(c->pin_root), "%s", ROS2EBPF_DEFAULT_PIN_ROOT);
     c->log_level = LOG_INFO;
+    c->log_sink = LOG_SINK_AUTO;
 }
 
 static int parse_bool(const char *v, int *out)
@@ -136,6 +137,10 @@ static int apply(struct config *c, const char *path, const char *val, int in_seq
         else if (!strcasecmp(val, "info")) c->log_level = LOG_INFO;
         else if (!strcasecmp(val, "debug")) c->log_level = LOG_DEBUG;
         else goto bad;
+    }
+    else if (!strcmp(path, "log_sink")) {
+        if ((c->log_sink = log_sink_parse(val)) < 0)
+            goto bad;
     }
     else log_warn("config: unknown key %s (ignored)", path);
     return 0;

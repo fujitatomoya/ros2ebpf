@@ -51,6 +51,7 @@ def test_coerce():
     assert coerce('histogram_buckets_seconds', '[0.001, 0.01]') == [0.001, 0.01]
     assert coerce('action_duration_buckets_seconds', '[1, 10, 60]') == [1, 10, 60]
     assert coerce('log_level', 'debug') == 'debug'
+    assert coerce('log_sink', 'journal') == 'journal'
     with pytest.raises(ValueError):
         coerce('probes.publish', 'maybe')
     with pytest.raises(ValueError):
@@ -88,6 +89,18 @@ def test_status_table(capsys):
     out = capsys.readouterr().out
     assert 'local' in out and 'yes' in out and '15/15' in out and '0,7' in out and '1h02m' in out
     assert 'remote' in out and 'ERR' in out
+    # -v: where the log is; a daemon without the `log` key (older) has no such line
+    StatusVerb.print_table(results, {}, verbose=True)
+    assert '  log:' not in capsys.readouterr().out
+    results['local']['log'] = {'level': 'info', 'sink': 'auto', 'targets': ['stderr', 'journal'],
+                               'journal_identifier': 'ros2ebpfd', 'journal_dropped': 0}
+    StatusVerb.print_table(results, {}, verbose=True)
+    out = capsys.readouterr().out
+    assert '  log: level info, sink auto -> stderr, journal (journalctl -t ros2ebpfd)\n' in out
+    results['local']['log'].update(sink='journal', targets=['journal'], journal_dropped=3)
+    StatusVerb.print_table(results, {}, verbose=True)
+    out = capsys.readouterr().out
+    assert 'sink journal -> journal (journalctl -t ros2ebpfd), 3 record(s) not taken by the journal' in out
 
 
 def test_elf_parser_on_libc():

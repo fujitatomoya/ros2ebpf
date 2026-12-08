@@ -41,6 +41,7 @@ struct config {
     char expectations_file[512];
     char pin_root[256];
     int log_level;
+    int log_sink;             /* enum log_sink */
 };
 
 void config_defaults(struct config *c);

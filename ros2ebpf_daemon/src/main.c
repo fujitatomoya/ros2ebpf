@@ -35,8 +35,6 @@
 #define ROS2EBPFD_VERSION "0.1.0"
 #endif
 
-int g_log_level = LOG_INFO;
-
 struct daemon {
     struct config cfg;
     struct probes probes;
@@ -118,6 +116,30 @@ static int render_metrics(void *ctx, struct ros2ebpf_buf *out)
     return rc;
 }
 
+/* ---- log ------------------------------------------------------------------- */
+
+/* Select the configured sink and say where the log goes: at start, and when a reload changes it.
+ * The line is written after the switch, so it is in the sink that is in use from here on. */
+static void apply_log_sink(struct daemon *d, int announce)
+{
+    int before = log_targets();
+    int to = log_set_sink(d->cfg.log_sink);
+    if (!announce && to == before)
+        return;
+    const char *sink = log_sink_name(d->cfg.log_sink);
+    if (to & LOG_TO_JOURNAL)
+        log_info("log: sink=%s -> %sjournal (journalctl -t " LOG_IDENTIFIER ")", sink,
+                 to & LOG_TO_STDERR ? "stderr, " : "");
+    else if (d->cfg.log_sink == LOG_SINK_STDERR)
+        log_info("log: sink=%s -> stderr", sink);
+    else if (d->cfg.log_sink == LOG_SINK_AUTO)
+        log_info("log: sink=%s -> stderr (no journal at %s: %s)", sink, log_journal_socket(),
+                 strerror(-log_journal_error()));
+    else
+        log_warn("log: sink=%s -> stderr: cannot reach the journal at %s: %s", sink, log_journal_socket(),
+                 strerror(-log_journal_error()));
+}
+
 /* ---- reload ---------------------------------------------------------------- */
 
 static void load_expectations(struct daemon *d)
@@ -177,6 +199,8 @@ static int do_reload(struct daemon *d, char *msg, size_t n)
     }
     d->cfg = fresh;
     g_log_level = d->cfg.log_level;
+    log_set_fields(ROS2EBPFD_VERSION, d->hi.host, d->cfg.robot);
+    apply_log_sink(d, 0);
     probes_write_config(&d->probes, &d->cfg);
     probes_write_filters(&d->probes, &d->cfg);
     sync_families(d);
@@ -267,6 +291,20 @@ static struct json_object *status_json(struct daemon *d)
     json_object_object_add(ctl, "socket", jstr(d->cfg.control_socket));
     json_object_object_add(ctl, "http", jstr(d->cfg.control_http));
     json_object_object_add(o, "control", ctl);
+
+    int to = log_targets();
+    struct json_object *lg = json_object_new_object();
+    struct json_object *lt = json_object_new_array();
+    if (to & LOG_TO_STDERR)
+        json_object_array_add(lt, jstr("stderr"));
+    if (to & LOG_TO_JOURNAL)
+        json_object_array_add(lt, jstr("journal"));
+    json_object_object_add(lg, "level", jstr(log_level_name(g_log_level)));
+    json_object_object_add(lg, "sink", jstr(log_sink_name(d->cfg.log_sink)));
+    json_object_object_add(lg, "targets", lt);
+    json_object_object_add(lg, "journal_identifier", jstr(LOG_IDENTIFIER));
+    json_object_object_add(lg, "journal_dropped", json_object_new_int64((int64_t)log_journal_dropped()));
+    json_object_object_add(o, "log", lg);
 
     struct ros2ebpf_maps maps;
     probes_fill_maps(p, &maps);
@@ -424,6 +462,8 @@ static struct json_object *config_json(struct daemon *d)
     json_object_object_add(o, "control", co);
     json_object_object_add(o, "expectations_file", jstr(c->expectations_file));
     json_object_object_add(o, "pin_root", jstr(c->pin_root));
+    json_object_object_add(o, "log_level", jstr(log_level_name(c->log_level)));
+    json_object_object_add(o, "log_sink", jstr(log_sink_name(c->log_sink)));
     return o;
 }
 
@@ -575,6 +615,11 @@ int main(int argc, char **argv)
     d.metrics_fd = -1;
     d.started = time(NULL);
     config_defaults(&d.cfg);
+    /* `auto` until the file says otherwise: what is wrong with the file reaches the journal too.
+     * --check is a command, not the daemon: its output stays on the terminal. */
+    log_set_fields(ROS2EBPFD_VERSION, NULL, NULL);
+    if (!check)
+        log_set_sink(LOG_SINK_AUTO);
     if (config_load(&d.cfg, cfg_path))
         return 2;
     g_log_level = d.cfg.log_level;
@@ -621,6 +666,8 @@ int main(int argc, char **argv)
         return bad ? 1 : 0;
     }
 
+    log_set_fields(ROS2EBPFD_VERSION, d.hi.host, d.cfg.robot);
+    apply_log_sink(&d, 1);
     log_info("ros2ebpfd %s starting: host=%s machine_id=%s distro=%s arch=%s kernel=%s",
              ROS2EBPFD_VERSION, d.hi.host, d.hi.machine_id, d.hi.distro, d.hi.arch, d.hi.kernel);
     bump_memlock();

@@ -24,6 +24,7 @@ control:
   http: "${ROS2EBPF_CONTROL_HTTP:-}"
 expectations_file: /etc/ros2ebpf/expectations.yaml
 log_level: "${ROS2EBPF_LOG_LEVEL:-info}"
+log_sink: "${ROS2EBPF_LOG_SINK:-auto}"
 YAML
     echo "entrypoint: using generated $CFG" >&2
   fi

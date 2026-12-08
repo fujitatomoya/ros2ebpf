@@ -161,6 +161,7 @@ ros2ebpf/
 - **Identity** (§4.3): host-level facts once at start, per-process facts once per PID.
 - **Control**: unix-socket RPC for the CLI; SIGHUP reloads config (filters, expectations) without detaching; enabling/disabling a probe family at runtime attaches/detaches links, maps stay.
 - **Export**: runs the exporter module in-process by default (§5).
+- **Log**: lines on stderr and structured records in the systemd journal of the host (§13), so that the log outlives the container the daemon ran in.
 - Idle between scrapes; no polling of maps.
 
 ### 4.2 Why the rmw shim
@@ -398,6 +399,7 @@ control:
 expectations_file: /etc/ros2ebpf/expectations.yaml
 pin_root: /sys/fs/bpf/ros2ebpf
 log_level: info
+log_sink: auto                # auto | stderr | journal | both
 ```
 
 ```yaml
@@ -494,7 +496,7 @@ So the daemon is started and stopped by request, the way `ros2 daemon` is:
 sudo apt install ros-rolling-ros2ebpf-daemon                     # build farm package once released; or a colcon build
 ros2 ebpf doctor                                                  # kernel, bpffs, shim, offsets
 sudo editor /etc/ros2ebpf/config.yaml                             # robot name, shims, probes
-ros2 ebpf start                                                   # detached, via sudo -n; log in ~/.ros/log/ros2ebpfd.log
+ros2 ebpf start                                                   # detached, via sudo -n; log in ~/.ros/log/ros2ebpfd.log and in the journal
 ros2 ebpf status
 curl -s localhost:9477/metrics | grep ros2_rmw_publish_total | head
 ros2 ebpf stop                                                    # when done; the pinned maps keep the counters
@@ -577,3 +579,4 @@ Decisions taken while building the first version, where they refine rev. 3:
 | Control client | ssh `-W` to the socket | `ros2ebpf-ctl` (C, no ROS) speaks the line protocol; the CLI runs `ssh <host> ros2ebpf-ctl rpc` | also serves as the container readiness probe and as a scripting tool on hosts without ROS |
 | Filters | hashed allow-list | hashed `name_filter` map with per-name flags (`EXCLUDE`, `SEQ_GAP`) looked up once at first sight and copied into the stats entry; `reload` re-flags existing entries | one lookup on the cold path, zero on the hot path |
 | Defaults | — | `topics.exclude` defaults to `/parameter_events` and `/rosout`; an explicit empty list clears it | matches the documented behaviour even with a minimal config |
+| Log sink (#19) | stderr | stderr **and the systemd journal** (`log_sink: auto`), written through the journal's native protocol: one datagram per record on `/run/systemd/journal/socket`, sent without blocking (a journald that is behind is waited for 100 ms at most), with `SYSLOG_IDENTIFIER=ros2ebpfd`, `PRIORITY`, `CODE_*` and `ROS2EBPF_COMPONENT` / `_HOST` / `_ROBOT` / `_VERSION` fields; a record the journal does not take goes to stderr and is counted | stderr is where the daemon runs and is lost with its container; the journal is on the host, indexed and rotated by journald, and queried with `journalctl` live or afterwards. No `libsystemd`: the protocol is a few lines of C, the image and the dependency list stay as they are, and a container needs one read-only bind mount. The epoll loop must not stall on a journald that does not read |

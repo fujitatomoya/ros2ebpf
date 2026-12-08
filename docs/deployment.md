@@ -62,9 +62,14 @@ Same on every host, with Docker/Podman; the flags are those of the development c
 ```bash
 docker run -d --name ros2ebpfd --restart unless-stopped --pid host --privileged \
   -v /sys/fs/bpf:/sys/fs/bpf -v /sys/kernel/btf:/sys/kernel/btf:ro -v /etc/machine-id:/etc/machine-id:ro \
+  -v /run/systemd/journal:/run/systemd/journal:ro \
   -v /etc/ros2ebpf:/etc/ros2ebpf:ro --network host -e ROS2EBPF_HOST=$(hostname) ghcr.io/fujitatomoya/ros2ebpfd:0.1.0
 docker exec ros2ebpfd ros2ebpf-ctl status -q && echo healthy
+journalctl -t ros2ebpfd -n 20                # the daemon log, on the host
 ```
+
+With `/run/systemd/journal` mounted the daemon log is in the journal of the host as well as in `docker logs`, and it is still there after `docker rm`, a crash or a host reboot ([configuration.md](configuration.md#the-daemon-log-stderr-and-the-systemd-journal)).
+`-e ROS2EBPF_LOG_SINK=journal` (or `log_sink: journal` in a mounted config) keeps it out of `docker logs`.
 
 Kubernetes (k3s/MicroK8s on the robot): `deploy/k8s/robot/` runs the same container as a DaemonSet; see §5.
 
@@ -189,6 +194,8 @@ kubectl -n ros2ebpf exec ds/ros2ebpfd -- ros2ebpf-ctl status
 ROS nodes running as pods are covered through discovery; the pod's container id lands in `ros2_process_info{container}`.
 Nodes on the node itself are covered as well (hostPID).
 
+The DaemonSet mounts `/run/systemd/journal` of the node: the daemon log is in `kubectl logs` and in the journal of the node (`journalctl -t ros2ebpfd ROS2EBPF_HOST=<node>`), where it outlives the pod.
+
 ## 6. Multi-host verification plan
 
 What to run once all three layers are up (this is also the checklist in [testing.md](testing.md) §4):
@@ -207,5 +214,6 @@ What to run once all three layers are up (this is also the checklist in [testing
   It reads `environ` of ROS processes (`CAP_SYS_PTRACE`); that is the only process data it touches.
 - The control socket is group `ros2ebpf`, mode 0660. The optional control HTTP listener has no authentication; leave it off unless the robot LAN is trusted.
 - `/metrics` has no authentication either; restrict `9477/tcp` to the collector.
+- The journal mount of the container (`/run/systemd/journal`, read-only) lets the daemon write records to the journal of the host, as every process on the host can; it does not let it read the journal.
 - `remote_write` leaves the robot: use TLS and a per-robot token at the central ingress; rotate tokens by replacing the Secret / env and restarting the collector.
 - Nothing in this stack creates a DDS participant or sends anything on the ROS 2 domain.

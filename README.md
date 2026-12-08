@@ -115,6 +115,7 @@ WS=~/ros2_ws        # any colcon workspace you like; the container sees it at th
 mkdir -p $WS/src && git clone https://github.com/fujitatomoya/ros2ebpf.git $WS/src/ros2ebpf
 docker run -it --name ros2ebpf-dev --privileged --pid host --network host \
   -v /sys/fs/bpf:/sys/fs/bpf -v /etc/machine-id:/etc/machine-id:ro \
+  -v /run/systemd/journal:/run/systemd/journal:ro \
   -v $WS:$WS -w $WS tomoyafujita/ros2dev:rolling bash
 ```
 
@@ -125,6 +126,7 @@ docker run -it --name ros2ebpf-dev --privileged --pid host --network host \
 | `--network host` | every container of this demo is on the host network: the daemon's `:9477` is `localhost` for Prometheus, Prometheus is `localhost` for Grafana, and DDS works between nodes in different containers |
 | `-v /sys/fs/bpf:/sys/fs/bpf` | the pinned maps live on the host's bpffs, so counters survive the container |
 | `-v /etc/machine-id` | the `machine_id` label; optional |
+| `-v /run/systemd/journal` | the daemon log also goes to the journal of the host, where it stays when the container is gone (`journalctl -t ros2ebpfd` on the host); optional, leave it out on a host without systemd |
 | `-v $WS:$WS -w $WS` | the workspace at the same path inside and outside the container, so paths in `/etc/ros2ebpf/config.yaml` and in logs are valid in both; every shell below starts in it |
 
 `tomoyafujita/ros2dev:rolling` ([ros2_devenv_builder](https://github.com/fujitatomoya/ros2_devenv_builder)) is Ubuntu 26.04 with every build dependency of Rolling installed.
@@ -164,9 +166,10 @@ ros2 ebpf status -v                   # Healthy=yes, Links 17/17
 
 In the container everything is root.
 What `ros2 ebpf start` does when you are not root (`sudo`, the `ros2ebpf` group) is in [docs/cli.md](docs/cli.md#start-and-privileges).
-The daemon log is `~/.ros/log/ros2ebpfd.log`; expected lines:
+The daemon log is `~/.ros/log/ros2ebpfd.log` in the container, and in the journal of the host (`journalctl -t ros2ebpfd -f` in a shell on the host; [docs/configuration.md](docs/configuration.md#the-daemon-log-stderr-and-the-systemd-journal)); expected lines:
 
 ```
+I log: sink=auto -> stderr, journal (journalctl -t ros2ebpfd)
 I ros2ebpfd 0.1.0 starting: host=main machine_id=… distro=ubuntu-26.04 arch=x86_64 kernel=7.0.0-…
 I shim <workspace>/install/rmw_implementation/lib/librmw_implementation.so: distro=rolling arch=x86_64 dev=… ino=… (config)
 I probe family publish enabled: 2/2 links

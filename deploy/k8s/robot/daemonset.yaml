@@ -46,6 +46,9 @@ spec:
             - {name: machine-id, mountPath: /etc/machine-id, readOnly: true}
             - {name: config, mountPath: /etc/ros2ebpf, readOnly: true}
             - {name: run, mountPath: /run/ros2ebpf}
+            # the daemon log also goes to the journal of the node (log_sink: auto), where it stays
+            # when the pod is gone: `journalctl -t ros2ebpfd` on the node
+            - {name: journal, mountPath: /run/systemd/journal, readOnly: true}
             # ROS installed on the node itself (not only in pods)? mount it so
             # static shim entries in config.yaml resolve; discovery works without it.
             # - {name: ros, mountPath: /opt/ros, readOnly: true}
@@ -65,4 +68,6 @@ spec:
         - {name: machine-id, hostPath: {path: /etc/machine-id, type: File}}
         - {name: config, configMap: {name: ros2ebpf-config, optional: true}}
         - {name: run, emptyDir: {}}
+        # no type: a node without systemd-journald gets an empty directory, and the log stays on stderr
+        - {name: journal, hostPath: {path: /run/systemd/journal}}
         # - {name: ros, hostPath: {path: /opt/ros, type: Directory}}

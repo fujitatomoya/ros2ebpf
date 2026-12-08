@@ -6,7 +6,6 @@
 #include "offsets.h"
 #include "log.h"
 
-int g_log_level = LOG_WARN;
 static int fails;
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); fails++; } } while (0)
 
@@ -14,6 +13,7 @@ int main(int argc, char **argv)
 {
     const char *dir = argc > 1 ? argv[1] : "test";
     char path[512];
+    g_log_level = LOG_WARN;
     snprintf(path, sizeof(path), "%s/config_full.yaml", dir);
 
     struct config c;
@@ -21,6 +21,7 @@ int main(int argc, char **argv)
     CHECK(c.n_buckets == 31 && c.probe_publish && c.read_environ && c.discover_shims);
     CHECK(c.n_action_buckets == 16 && c.action_buckets[0] == 0.01 && c.action_buckets[15] == 1800);
     CHECK(c.n_exclude == 2 && !strcmp(c.exclude[1], "/rosout"));
+    CHECK(c.log_level == LOG_INFO && c.log_sink == LOG_SINK_AUTO);
     CHECK(config_load(&c, path) == 0);
     CHECK(!strcmp(c.host, "main"));
     CHECK(!strcmp(c.robot, "amr-07"));
@@ -41,6 +42,7 @@ int main(int argc, char **argv)
     CHECK(!strcmp(c.expectations_file, "/etc/ros2ebpf/exp.yaml"));
     CHECK(!strcmp(c.pin_root, "/sys/fs/bpf/test"));
     CHECK(c.log_level == LOG_DEBUG);
+    CHECK(c.log_sink == LOG_SINK_JOURNAL);
 
     /* seq_gap: all */
     snprintf(path, sizeof(path), "%s/config_seqall.yaml", dir);
@@ -50,6 +52,7 @@ int main(int argc, char **argv)
     CHECK(c2.seq_gap_all == 1 && c2.n_seq_gap == 0);
     CHECK(c2.n_buckets == 31 && c2.n_action_buckets == 16);  /* defaults kept */
     CHECK(c2.n_exclude == 0);   /* explicit empty list clears the default */
+    CHECK(c2.log_sink == LOG_SINK_AUTO);
 
     /* invalid */
     snprintf(path, sizeof(path), "%s/config_bad.yaml", dir);

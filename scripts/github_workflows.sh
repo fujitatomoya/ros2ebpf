@@ -16,8 +16,9 @@
 # uprobes to the mainline-built librmw_implementation.so, `ros2 ebpf
 # start` / `stop` on the mainline ros2cli drive its lifecycle, and the
 # end-to-end test runs the mainline demo nodes under the daemon and
-# asserts on the metrics. The last step runs nodes in other pid namespaces
-# than the daemon's.
+# asserts on the metrics. Then the daemon log is checked on stderr and in
+# the journal, and the last step runs nodes in other pid namespaces than
+# the daemon's.
 #
 # To avoid updating and modifying the files under `.github/workflows`,
 # this script should be adjusted accordingly, and `.github/workflows`
@@ -452,6 +453,108 @@ function end_to_end () {
     if [ "$fail" = 0 ]; then echo "e2e: all checks passed"; else echo "e2e: FAILED"; exit 1; fi
 }
 
+function journal_sink () {
+    # The daemon log in the systemd journal (#19), with the default `log_sink: auto`. The container
+    # has no journald: a datagram socket at the path of the journal's stands in for it and writes
+    # every record it receives as one JSON line. Where /run/systemd/journal is the one of the host
+    # (the development container of the README), the records go to the real journal, which cannot
+    # be read from in here: only what the daemon reports is checked then.
+    trap exit_trap ERR
+    echo "[${FUNCNAME[0]}]: the daemon log on stderr and in the journal."
+    cd ${COLCON_WORKSPACE}
+    local ctl="./install/bin/ros2ebpf-ctl -s /tmp/r2e.sock" sock=/run/systemd/journal/socket
+    local records=/tmp/journal.jsonl log=/tmp/ros2ebpfd.log fake="" fail=0 before after
+    ok() { echo "PASS journal: $1"; }
+    ko() { echo "FAIL journal: $1"; fail=1; }
+    log_status() { $ctl status | python3 -c "import json, sys; print(json.load(sys.stdin)['log']$1)"; }
+    if [ ! -S $sock ]; then
+        mkdir -p /run/systemd/journal
+        python3 - $sock $records <<'PY' &
+import json
+import socket
+import struct
+import sys
+
+s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+s.bind(sys.argv[1])
+with open(sys.argv[2], 'w') as out:
+    while True:
+        d = s.recv(65536)
+        rec, p = {}, 0
+        while p < len(d):
+            nl = d.index(b'\n', p)
+            eq = d.find(b'=', p, nl)
+            if eq >= 0:                               # FIELD=value\n
+                key, val, p = d[p:eq], d[eq + 1:nl], nl + 1
+            else:                                     # FIELD\n<le64 length><value>\n
+                n = struct.unpack('<Q', d[nl + 1:nl + 9])[0]
+                key, val, p = d[p:nl], d[nl + 9:nl + 9 + n], nl + 10 + n
+            rec[key.decode()] = val.decode(errors='replace')
+        out.write(json.dumps(rec) + '\n')
+        out.flush()
+PY
+        fake=$!
+        until [ -S $sock ]; do sleep 0.2; done
+    fi
+
+    : > $log                           # this run only: its lines are compared with the records
+    start_daemon > /tmp/start.out
+    cat /tmp/start.out
+    if grep -q "log: ${log}, journal (journalctl -t ros2ebpfd)" /tmp/start.out; then ok "'ros2 ebpf start' says where the log is"; else ko "'ros2 ebpf start' summary"; fi
+    if [ "$(log_status "['targets']")" = "['stderr', 'journal']" ]; then ok "status: stderr and journal with log_sink auto"; else ko "status targets $(log_status "['targets']")"; fi
+    if ROS2EBPF_SOCKET=/tmp/r2e.sock ros2 ebpf status -v | grep -q 'log: level info, sink auto -> stderr, journal'; then ok "'ros2 ebpf status -v' shows the log line"; else ko "'ros2 ebpf status -v'"; fi
+    if [ -z "$fake" ]; then
+        echo "SKIP journal: $sock is a real journal, its records cannot be read from this container"
+    else
+        # one record per line of the log, with the fields `journalctl` selects by
+        if python3 - $records <<'PY'
+import json
+import sys
+
+recs = [json.loads(line) for line in open(sys.argv[1])]
+ready = [r for r in recs if r['MESSAGE'].startswith('ready: ')]
+assert len(ready) == 1, [r['MESSAGE'] for r in recs]
+r = ready[0]
+want = {'SYSLOG_IDENTIFIER': 'ros2ebpfd', 'PRIORITY': '6', 'ROS2EBPF_HOST': 'e2e',
+        'ROS2EBPF_COMPONENT': 'main', 'CODE_FILE': 'main.c', 'CODE_FUNC': 'main'}
+assert {k: r.get(k) for k in want} == want, r
+assert r.get('ROS2EBPF_VERSION') and r['CODE_LINE'].isdigit() and 'ROS2EBPF_ROBOT' not in r, r
+assert {'main', 'probes', 'control'} <= {x['ROS2EBPF_COMPONENT'] for x in recs}, recs
+assert all(x['SYSLOG_IDENTIFIER'] == 'ros2ebpfd' and x['PRIORITY'] in '3467' for x in recs), recs
+PY
+        then ok "records carry SYSLOG_IDENTIFIER, PRIORITY, CODE_* and ROS2EBPF_* fields"; else ko "fields of the records"; fi
+        before=$(grep -c . $log); after=$(grep -c . $records)
+        if grep -q ' I ready: ' $log && [ "$before" = "$after" ]; then ok "the same $before lines are on stderr"; else ko "stderr has $before lines, the journal $after records"; fi
+
+        # log_sink: journal on reload: stderr gets nothing more
+        echo 'log_sink: journal' >> /tmp/ci.yaml
+        $ctl reload > /dev/null
+        before=$(grep -c . $log)
+        $ctl reset > /dev/null
+        sleep 1
+        after=$(grep -c . $log)
+        if [ "$before" = "$after" ] && grep -q '"MESSAGE": "reset: ' $records && [ "$(log_status "['targets']")" = "['journal']" ]; then
+            ok "log_sink journal: the journal alone after a reload"
+        else
+            ko "log_sink journal (stderr lines $before -> $after, targets $(log_status "['targets']"))"
+        fi
+
+        # the journal goes away: nothing is lost, stderr takes the lines and the daemon counts them
+        kill $fake; wait $fake 2>/dev/null || true
+        $ctl reset > /dev/null
+        sleep 1
+        if [ "$(grep -c ' I reset: ' $log)" -ge 1 ] && [ "$(log_status "['journal_dropped']")" -ge 1 ]; then
+            ok "without the journal the lines go to stderr and are counted ($(log_status "['journal_dropped']"))"
+        else
+            ko "journal gone (dropped $(log_status "['journal_dropped']"))"
+        fi
+        rm -f $sock; rmdir /run/systemd/journal 2>/dev/null || true
+        sed -i '/^log_sink:/d' /tmp/ci.yaml
+    fi
+    stop_daemon
+    if [ "$fail" = 0 ]; then echo "journal: all checks passed"; else echo "journal: FAILED"; exit 1; fi
+}
+
 function pid_namespaces () {
     # ROS processes in another pid namespace than the daemon's. `unshare` makes the namespaces, so
     # this needs no container runtime; the relation is the one of a container to its host.
@@ -572,6 +675,7 @@ test_colcon_package
 check_rmw_offsets
 verify_daemon
 end_to_end
+journal_sink
 pid_namespaces
 
 exit 0
