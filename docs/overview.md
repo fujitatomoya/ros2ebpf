@@ -26,7 +26,7 @@ style: |
 
 ## ROS 2 full observability statistics empowered by eBPF
 
-Publish / take / service-call rates, drop indicators and per-process identity for every ROS 2 process on a host, <span style="color:red;">***without touching, rebuilding or restarting the nodes***</span>.
+Publish / take / service-call rates, action goals, results and durations, drop indicators and per-process identity for every ROS 2 process on a host, <span style="color:red;">***without touching, rebuilding or restarting the nodes***</span>.
 
 <https://github.com/fujitatomoya/ros2ebpf>
 
@@ -49,6 +49,7 @@ Publish / take / service-call rates, drop indicators and per-process identity fo
 What an operator should get, on a robot that is already running:
 
 - Publish, take and service request / response **frequency** per endpoint, per process, per host, per robot.
+- **Actions** as actions: goals accepted and rejected, results by status, the time from goal to result.
 - **Drop indicators** where they are observable: sequence gaps on take, kernel UDP receive-queue drops, publish / take imbalance between hosts.
 - <span style="color:red;">***No code change, no rebuild, no restart***</span>, and no DDS participant added to the ROS 2 graph.
 - Any RMW implementation, any client library, nodes in containers included.
@@ -95,8 +96,8 @@ What an operator should get, on a robot that is already running:
 |---|---|
 | `rmw_publish`, `rmw_publish_loaned_message` | publishes, and the inter-publish interval histogram |
 | `rmw_take_with_info` (return probe) | takes with `taken == true`, sequence-number gaps |
-| `rmw_send_request`, `rmw_take_response` | service calls, client side |
-| `rmw_take_request`, `rmw_send_response` | service calls, server side |
+| `rmw_send_request`, `rmw_take_response` | service calls, client side; the goal and result calls of an action |
+| `rmw_take_request`, `rmw_send_response` | service calls, server side; `accepted` and `status` of an action |
 | `rmw_destroy_*`, `sched_process_exit` | cleanup: the counters live with the endpoint |
 | `udp_fail_queue_rcv_skb` (kernel tracepoint) | UDP datagrams dropped on a full receive queue |
 
@@ -125,6 +126,26 @@ ros2_rmw_publish_total{host="main",robot="amr-07",domain_id="5",comm="talker",to
 ros2_rmw_take_total{host="perception",robot="amr-07",domain_id="5",comm="listener",topic="/chatter"} 1180
 ros2_process_info{host="main",robot="amr-07",comm="talker",pid="4211",domain_id="5",rmw="rmw_fastrtps_cpp",container=""} 1
 ```
+
+---
+
+# Actions: three services and two topics
+
+<style scoped>section { font-size: 22px; }</style>
+
+- `rmw` has no action: `/fibonacci` is `send_goal`, `cancel_goal`, `get_result` (services) and `feedback`, `status` (topics) under `/fibonacci/_action/`.
+- The probe recognises them by the end of the name, once per endpoint, and the exporter adds series **by action**.
+- It reads `goal_id`, `accepted` and `status`: the first member of their message in the C struct (`rclpy`) and the C++ one (`rclcpp`), so no offset per action type.
+
+| Metric | Type | Meaning |
+|---|---|---|
+| `ros2_rmw_action_request_total`, `…_response_total` | counter | the three services, by `call` and `side` |
+| `ros2_rmw_action_goal_total` | counter | goals by `accepted`: `true` or `false` |
+| `ros2_rmw_action_result_total` | counter | results by `status`: `succeeded`, `canceled`, `aborted`, `unknown` |
+| `ros2_rmw_action_goal_duration_seconds` | histogram | goal request to result response of the same goal |
+| `ros2_rmw_action_feedback_total`, `…_status_total` | counter | the two topics: publishes on the server, takes on the client |
+
+- **Goal duration** is timed on the client and on the server, each with its own clock: the difference is what the transport and the executors add.
 
 ---
 
@@ -167,12 +188,15 @@ ros2_process_info{host="main",robot="amr-07",comm="talker",pid="4211",domain_id=
 
 # Implementation overview
 
+<style scoped>section { font-size: 23px; }</style>
+
 - **BPF programs** (`ros2ebpf_daemon/bpf/`): `rmw_probes.bpf.c` and `udp_drops.bpf.c`.
   - Maps keyed by `(pid, handle)`: `endpoints` (counters, histogram, name), `processes` (identity), a ring buffer for new and exited pids.
   - Topic filters are hashed and evaluated at first sight: an excluded topic costs one lookup and nothing more.
 - **Daemon** (`ros2ebpf_daemon/src/`): loader and attacher, shim discovery every 5 s, identity resolver, control socket, configuration reload without detaching.
 - **Exporter** (`ros2ebpf_exporter/`): `maps.h` is the contract shared by BPF, daemon and exporter, with an ABI number checked at start.
-- **Probe families** can be attached and detached at runtime: `publish`, `take`, `services`, `udp_drops`.
+- **Probe families** can be attached and detached at runtime: `publish`, `take`, `services`, `udp_drops`; actions follow their services and topics.
+- **Log**: stderr and the systemd journal of the host (native protocol, no `libsystemd`): `journalctl -t ros2ebpfd` has it after the container is gone.
 - **Self-health is exported too**: links attached vs configured, map occupancy, read failures, scrape duration.
 
 ---
@@ -184,7 +208,7 @@ ros2_process_info{host="main",robot="amr-07",comm="talker",pid="4211",domain_id=
 | Verb | What it does |
 |---|---|
 | `start` / `stop` | spawn the daemon detached / ask it to exit; the counters stay in the pinned maps |
-| `status`, `doctor` | health and readiness; kernel, BTF, bpffs, capabilities, shim symbols |
+| `status`, `doctor` | health, readiness and where the log goes; kernel, BTF, bpffs, capabilities, shim symbols |
 | `top`, `monitor` | live rates without Prometheus or a browser; `monitor` is the full-screen terminal view above |
 | `enable` / `disable`, `reload`, `reset` | probe families at runtime; re-read the configuration; restart the counters from zero |
 | `config`, `expectations capture` | edit `config.yaml` with validation; write expected rates from what is observed now |
@@ -195,6 +219,8 @@ ros2_process_info{host="main",robot="amr-07",comm="talker",pid="4211",domain_id=
 
 # Metrics
 
+<style scoped>table { font-size: 0.7em; }</style>
+
 | Metric | Type | Source |
 |---|---|---|
 | `ros2_rmw_publish_total` | counter | `rmw_publish`, `rmw_publish_loaned_message` |
@@ -202,12 +228,13 @@ ros2_process_info{host="main",robot="amr-07",comm="talker",pid="4211",domain_id=
 | `ros2_rmw_take_total` | counter | `rmw_take_with_info` with `taken == true` |
 | `ros2_rmw_take_seq_gap_total`, `…_seq_lost_total` | counter | gaps in the publication sequence number, where the RMW fills it |
 | `ros2_rmw_service_request_total`, `…_response_total` | counter | `side="client"` and `side="server"` of the same call |
+| `ros2_rmw_action_*` | both | by action: calls, goals, results by status, goal duration |
 | `ros2_udp_rcvbuf_drop_total{port,comm}` | counter | kernel UDP receive-queue drops, by local port |
 | `ros2_topic_expected_hz`, `ros2_topic_expected_takers` | gauge | `expectations.yaml`, per robot |
 | `ros2_process_info`, `ros2ebpf_host_info` | gauge = 1 | identity: pid, rmw, container; arch, kernel, offset table |
 | `ros2ebpf_probes_attached`, `ros2ebpf_map_entries`, … | both | daemon and exporter self-health |
 
-- Labels: `host` and `robot` on every series; `domain_id`, `comm` and `topic` / `service` on endpoint series.
+- Labels: `host` and `robot` on every series; `domain_id`, `comm` and `topic` / `service` / `action` on endpoint series.
 
 ---
 
@@ -246,7 +273,7 @@ ros2_process_info{host="main",robot="amr-07",comm="talker",pid="4211",domain_id=
 Dashboards are provisioned from `deploy/grafana/`, folder **ROS 2**:
 
 - **ROS 2 fleet**: robots reporting, hosts down, topics below expectation, firing alerts.
-- **ROS 2 robot**: rate against expectation, cross-host takes against publishes.
+- **ROS 2 robot**: rate against expectation, cross-host takes against publishes, action results by status and goal duration.
 - **ROS 2 host**: rates per process and topic, inter-publish interval heatmap.
 - **ros2ebpf daemon health**: probe links, map entries, failures.
 - **ROS 2 demo**: the single-host dashboard of the README demo, on the right.
@@ -272,10 +299,13 @@ Dashboards are provisioned from `deploy/grafana/`, folder **ROS 2**:
 
 # What is missing, and the plan
 
+<style scoped>section { font-size: 22px; }</style>
+
 - **Intra-process publishes** bypass `rmw_publish` and are not counted; next: the `rclcpp_intra_publish` tracepoint, and node names as a label.
-- **Drops inside DDS** (reliable reader history overflow) are invisible from outside; sequence gaps on take are the proxy.
-- **Sequence gaps** need an RMW that fills `publication_sequence_number` (Fast DDS, Connext), and are exact for single-publisher topics only.
+- **Drops inside DDS** are invisible from outside; sequence gaps on take are the proxy, where the RMW fills `publication_sequence_number` (Fast DDS, Connext), and exact for single-publisher topics only.
 - **Cross-host loss is a rate inequality**, not a per-message match: hosts do not share a clock.
+- **Message sizes** do not pass through the shim: `rmw` gets a typed struct, and the vendor library serializes it.
+- **Actions**: a goal is timed only when it starts while the probes are attached; no view in `top` / `monitor` and no alert rule yet.
 - **Domain ID** comes from the environment only; next: `rcl_init`, for processes that set it through init options.
 - **Sinks**: Prometheus text today; OTLP push and a ROS 2 topic are what the external exporter mode is for.
 - **Platform**: Linux only, ROS 2 Rolling only; packages are not yet released to the ROS build farm.
