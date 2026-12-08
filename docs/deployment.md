@@ -68,6 +68,12 @@ docker exec ros2ebpfd ros2ebpf-ctl status -q && echo healthy
 
 Kubernetes (k3s/MicroK8s on the robot): `deploy/k8s/robot/` runs the same container as a DaemonSet; see §5.
 
+### Upgrading with an external exporter
+
+With `exporter.mode: external`, stop `ros2ebpf-exporter` before upgrading the daemon, and start the new version of both.
+An exporter of map ABI 1 (before the 31-bound histogram) does not check the map layout: if it keeps running while the new daemon recreates the maps, it overflows its buffers at the next scrape.
+Later versions refuse maps of another ABI with an error.
+
 ## 2. One host of the robot: expectations and the collector
 
 Pick the host that is always on (usually `main`).

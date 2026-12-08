@@ -68,7 +68,7 @@ ros2ebpf/ros2ebpf/verb/*.py                 one file per verb
 Rules:
 
 - Any change to a struct layout, map name, key or value type bumps `ROS2EBPF_MAP_ABI`.
-  The daemon compares it with `config.abi` of previously pinned maps at start and recreates them when different (counters reset once); an external exporter must do the same check.
+  The daemon compares it with `config.abi` of previously pinned maps at start and recreates them when different (counters reset once); an external exporter must do the same check (`ros2ebpf_maps_open()` does: it refuses maps of another key / value size or ABI before any lookup).
 - Only fixed-width integers and char arrays; no libc types (the header is compiled with `clang -target bpf`).
 - New fields go at the end of a struct; new maps get a `ROS2EBPF_MAP_*` name and are optional for the reader when they belong to an optional probe family (like `udp_drops`).
 
