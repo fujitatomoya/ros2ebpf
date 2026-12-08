@@ -5,9 +5,11 @@
  * architecture, and CI regenerates the values from the rmw headers of mainline
  * on every commit (check_rmw_offsets in scripts/github_workflows.sh) so a
  * layout change on mainline fails the build until the row is updated. The
- * public rmw handles start with { implementation_identifier, data, <name> }
- * and rmw_message_info_t carries publication_sequence_number at offset 16 on
- * both LP64 targets, hence the identical values. The row in use is exported
+ * public rmw handles start with { implementation_identifier, data, <name> },
+ * rmw_message_info_t carries publication_sequence_number at offset 16, and
+ * rmw_service_info_t has its rmw_request_id_t (writer_guid[16], then
+ * sequence_number) after two timestamps, on both LP64 targets, hence the
+ * identical values. The row in use is exported
  * per host as ros2ebpf_host_info{offset_table="rolling/<arch>"}.
  * ros2ebpf_daemon/offsets/gen.sh prints the row for a given Rolling install.
  */
@@ -23,8 +25,8 @@
 #include "offsets.h"
 
 static const struct offset_entry table[] = {
-    { "rolling", "x86_64",  16, 16 },
-    { "rolling", "aarch64", 16, 16 },
+    { "rolling", "x86_64",  16, 16, 16, 16 },
+    { "rolling", "aarch64", 16, 16, 16, 16 },
 };
 
 const struct offset_entry *offsets_lookup(const char *distro, const char *arch)
@@ -61,6 +63,8 @@ void offsets_apply(const struct offset_entry *e, struct ros2ebpf_config *cfg)
 {
     cfg->name_off_pub = cfg->name_off_sub = cfg->name_off_client = cfg->name_off_service = e->name_off;
     cfg->msginfo_off_pubseq = e->msginfo_pubseq;
+    cfg->svcinfo_off_reqid = e->svcinfo_reqid;
+    cfg->reqid_off_seq = e->reqid_seq;
 }
 
 static const char *required_syms[] = {

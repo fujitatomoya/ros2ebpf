@@ -10,8 +10,8 @@
 # ros2ebpf follows rolling only (fujitatomoya/ros2ebpf#8, #15): the daemon
 # probes librmw_implementation.so through struct offsets of rmw, and the
 # CLI is a ros2cli plugin. Mainline head of rmw, rmw_implementation,
-# ros2cli and demo_nodes_cpp (with everything they need) is built from
-# source here; then the offset table in ros2ebpf_daemon/src/offsets.c is
+# ros2cli, demo_nodes_cpp and action_tutorials_cpp (with everything they
+# need) is built from source here; then the offset table in ros2ebpf_daemon/src/offsets.c is
 # checked against the mainline rmw headers, the daemon attaches its
 # uprobes to the mainline-built librmw_implementation.so, `ros2 ebpf
 # start` / `stop` on the mainline ros2cli drive its lifecycle, and the
@@ -79,7 +79,8 @@ function setup_colcon_env () {
     echo "[${FUNCNAME[0]}]: set up colcon build environment."
     mkdir -p ${COLCON_WORKSPACE}/src
     cd ${COLCON_WORKSPACE}
-    # mainline source; rmw, rmw_implementation, ros2cli and demo_nodes_cpp with their dependencies are built below
+    # mainline source; rmw, rmw_implementation, ros2cli, demo_nodes_cpp and action_tutorials_cpp with their
+    # dependencies are built below
     vcs import --shallow --input https://raw.githubusercontent.com/ros2/ros2/${ROS_DISTRO}/ros2.repos src
     # One RMW (Fast DDS, the default) is all the daemon needs to be probed through; the other RMW
     # implementations and their vendored middlewares (Zenoh's Rust build above all) cost most of
@@ -100,14 +101,14 @@ function install_build_dependencies () {
     # Only with ROS2EBPF_CI_ROSDEP=1: the ros2dev image has every build dependency of the distro
     # already, but it is amd64 only. The arm64 job runs in ros:<distro>-ros-base instead (vcs,
     # colcon, rosdep, compilers), so the system dependencies of the packages built here (mainline
-    # up to rmw, ros2cli and demo_nodes_cpp, plus ros2ebpf) are installed with rosdep.
+    # up to rmw, ros2cli, demo_nodes_cpp and action_tutorials_cpp, plus ros2ebpf) are installed with rosdep.
     trap exit_trap ERR
     [ "${ROS2EBPF_CI_ROSDEP:-0}" = 1 ] || return 0
     echo "[${FUNCNAME[0]}]: install the build dependencies with rosdep."
     cd ${COLCON_WORKSPACE}
     rosdep update --rosdistro ${ROS_DISTRO}
     local paths
-    paths=$(colcon list --paths-only --packages-up-to rmw ros2cli demo_nodes_cpp ${ROS2EBPF_PACKAGES})
+    paths=$(colcon list --paths-only --packages-up-to rmw ros2cli demo_nodes_cpp action_tutorials_cpp ${ROS2EBPF_PACKAGES})
     # Skipped keys: the packages under COLCON_IGNORE (setup_colcon_env), which rosdep would
     # otherwise install as binaries (rmw_connextdds pulls RTI Connext, whose license prompt stops
     # apt), and their vendored middlewares; libbpf-dev and bpftool have no rosdep key yet,
@@ -123,16 +124,17 @@ function install_build_dependencies () {
 
 function build_colcon_package () {
     trap exit_trap ERR
-    echo "[${FUNCNAME[0]}]: build rmw, rmw_implementation, ros2cli, demo_nodes_cpp (mainline) and the ros2ebpf packages."
+    echo "[${FUNCNAME[0]}]: build rmw, rmw_implementation, ros2cli, demo_nodes_cpp, action_tutorials_cpp (mainline) and the ros2ebpf packages."
     cd ${COLCON_WORKSPACE}
     # Mainline first: ros2cli pulls rclpy, rcl and rmw_implementation (with Fast DDS),
-    # demo_nodes_cpp adds rclcpp. Release and no test targets keep it within the runner's disk;
+    # demo_nodes_cpp adds rclcpp, action_tutorials_cpp adds rclcpp_action and the Fibonacci action
+    # server. Release and no test targets keep it within the runner's disk;
     # the build trees are dropped afterwards, install/ is all the rest needs.
     # RMW_IMPLEMENTATION_DISABLE_RUNTIME_SELECTION=OFF: with a single RMW available,
     # rmw_implementation would link to it directly and not build librmw_implementation.so, the
     # library the daemon probes.
     colcon build --merge-install --event-handlers console_cohesion+ \
-        --packages-up-to rmw ros2cli demo_nodes_cpp \
+        --packages-up-to rmw ros2cli demo_nodes_cpp action_tutorials_cpp \
         --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
                      -DRMW_IMPLEMENTATION_DISABLE_RUNTIME_SELECTION=OFF
     du -sh build install | tr '\n' ' '; echo; df -h /tmp | tail -1
@@ -161,13 +163,13 @@ function check_rmw_offsets () {
     local arch
     arch=$(uname -m)
     local expected
-    expected=$(sed -n "s/.*{ *\"${ROS_DISTRO}\", *\"${arch}\", *\([0-9]*\), *\([0-9]*\) *}.*/\1 \2/p" \
-        src/ros2ebpf/ros2ebpf_daemon/src/offsets.c)
+    expected=$(sed -n "s/.*{ *\"${ROS_DISTRO}\", *\"${arch}\", *\([0-9, ]*[0-9]\) *}.*/\1/p" \
+        src/ros2ebpf/ros2ebpf_daemon/src/offsets.c | tr -d ',')
     local out
     out=$(sh src/ros2ebpf/ros2ebpf_daemon/offsets/gen.sh "${COLCON_WORKSPACE}/install")
     echo "$out"
     local actual
-    actual=$(echo "$out" | sed -n 's/.*{ *"[^"]*", *"[^"]*", *\([0-9]*\), *\([0-9]*\) *}.*/\1 \2/p')
+    actual=$(echo "$out" | sed -n 's/.*{ *"[^"]*", *"[^"]*", *\([0-9, ]*[0-9]\) *}.*/\1/p' | tr -d ',')
     if [ -z "$expected" ] || [ "$expected" != "$actual" ]; then
         echo "offset table row (${ROS_DISTRO}, ${arch}) = [${expected}] does not match mainline rmw = [${actual}]: update src/offsets.c"
         exit 1
@@ -233,9 +235,44 @@ YAML
     ROS2EBPF_SOCKET=/tmp/r2e.sock ros2 ebpf status
 }
 
+function action_client_script () {
+    # An action client that stays: the Fibonacci client of action_tutorials_cpp exits with its
+    # result, and the series of a process go with it. Every 4 s a goal of order 3 (the server
+    # answers after 2 s), and once a goal the server rejects (order > 46). rclpy hands rmw the C
+    # structs of the messages and the rclcpp server the C++ ones: the probes read both.
+    cat > "$1" <<'PY'
+import rclpy
+from example_interfaces.action import Fibonacci
+from rclpy.action import ActionClient
+from rclpy.node import Node
+
+rclpy.init()
+node = Node('e2e_action_client')
+client = ActionClient(node, Fibonacci, 'fibonacci')
+assert client.wait_for_server(timeout_sec=30), 'no action server'
+
+
+def goal(order):
+    future = client.send_goal_async(Fibonacci.Goal(order=order), feedback_callback=lambda feedback: None)
+    rclpy.spin_until_future_complete(node, future)
+    handle = future.result()
+    if handle.accepted:
+        result = handle.get_result_async()
+        rclpy.spin_until_future_complete(node, result)
+
+
+goal(3)
+goal(50)
+while rclpy.ok():
+    rclpy.spin_once(node, timeout_sec=2)
+    goal(3)
+PY
+}
+
 function end_to_end () {
-    # Mainline demo nodes (talker, listener, add_two_ints server + a client once per second) run
-    # under the daemon; assertions on `ros2ebpf-ctl metrics`.
+    # Mainline demo nodes (talker, listener, add_two_ints server + a client once per second, the
+    # Fibonacci action server + an action client) run under the daemon; assertions on
+    # `ros2ebpf-ctl metrics`.
     trap exit_trap ERR
     echo "[${FUNCNAME[0]}]: end-to-end with the mainline demo nodes."
     cd ${COLCON_WORKSPACE}
@@ -245,6 +282,9 @@ function end_to_end () {
     $bin/listener > /dev/null 2>&1 &
     $bin/add_two_ints_server > /dev/null 2>&1 &
     ( while true; do $bin/add_two_ints_client > /dev/null 2>&1 || true; sleep 1; done ) &
+    ${COLCON_WORKSPACE}/install/lib/action_tutorials_cpp/fibonacci_action_server > /dev/null 2>&1 &
+    action_client_script /tmp/action_client.py
+    python3 /tmp/action_client.py > /tmp/action_client.log 2>&1 &
     DEMO_PIDS=$(jobs -p | tr '\n' ' ')
     sleep 10
 
@@ -265,6 +305,38 @@ function end_to_end () {
     local nr
     nr=$(val 'ros2ebpf_name_read_failures_total{host="e2e"}')
     if [ "$nr" = "0" ]; then echo "PASS no name read failures"; else echo "FAIL name read failures: $nr"; fail=1; fi
+
+    # the action /fibonacci: rclcpp server (comm fibonacci_actio), rclpy client (comm python3)
+    local act="domain_id=\"${ROS_DOMAIN_ID}\",comm=\"fibonacci_actio\",action=\"/fibonacci\""
+    local actc="domain_id=\"${ROS_DOMAIN_ID}\",comm=\"python3\",action=\"/fibonacci\""
+    local i
+    for i in $(seq 30); do      # the first goal: discovery, then 2 s on the server
+        m | grep -qE "^ros2_rmw_action_result_total\{host=\"e2e\",${actc},side=\"client\",status=\"succeeded\"\} [1-9]" && break
+        sleep 1
+    done
+    sleep 1                     # the goal the server rejects follows the first result
+    check "action: goal requests on the server side"     "^ros2_rmw_action_request_total\{host=\"e2e\",${act},call=\"send_goal\",side=\"server\"\} [2-9]"
+    check "action: goal requests on the client side"     "^ros2_rmw_action_request_total\{host=\"e2e\",${actc},call=\"send_goal\",side=\"client\"\} [2-9]"
+    check "action: goal accepted (server)"               "^ros2_rmw_action_goal_total\{host=\"e2e\",${act},side=\"server\",accepted=\"true\"\} [1-9]"
+    check "action: goal rejected once (server)"          "^ros2_rmw_action_goal_total\{host=\"e2e\",${act},side=\"server\",accepted=\"false\"\} 1$"
+    check "action: goal rejected once (client)"          "^ros2_rmw_action_goal_total\{host=\"e2e\",${actc},side=\"client\",accepted=\"false\"\} 1$"
+    check "action: result succeeded (server)"            "^ros2_rmw_action_result_total\{host=\"e2e\",${act},side=\"server\",status=\"succeeded\"\} [1-9]"
+    check "action: result succeeded (client)"            "^ros2_rmw_action_result_total\{host=\"e2e\",${actc},side=\"client\",status=\"succeeded\"\} [1-9]"
+    check "action: no aborted result"                    "^ros2_rmw_action_result_total\{host=\"e2e\",${act},side=\"server\",status=\"aborted\"\} 0$"
+    check "action: feedback published by the server"     "^ros2_rmw_action_feedback_total\{host=\"e2e\",${act},side=\"server\"\} [1-9]"
+    check "action: feedback taken by the client"         "^ros2_rmw_action_feedback_total\{host=\"e2e\",${actc},side=\"client\"\} [1-9]"
+    check "action: endpoints stay in the service series" "^ros2_rmw_service_request_total\{.*comm=\"fibonacci_actio\",service=\"/fibonacci/_action/send_goal\",side=\"server\"\} [2-9]"
+    # goal request to result response: 2 s on the server (two periods of its 1 Hz loop), on both sides
+    local side dsum dcount
+    for side in server:"${act}" client:"${actc}"; do
+        dsum=$(val "ros2_rmw_action_goal_duration_seconds_sum{host=\"e2e\",${side#*:},side=\"${side%%:*}\"}")
+        dcount=$(val "ros2_rmw_action_goal_duration_seconds_count{host=\"e2e\",${side#*:},side=\"${side%%:*}\"}")
+        if awk -v s="${dsum:-0}" -v c="${dcount:-0}" 'BEGIN { exit !(c >= 1 && s / c > 1.5 && s / c < 4) }'; then
+            echo "PASS action: goal duration on the ${side%%:*} side ($dsum s over $dcount goals)"
+        else
+            echo "FAIL action: goal duration on the ${side%%:*} side (sum '$dsum', count '$dcount')"; fail=1
+        fi
+    done
 
     local c1 c2
     c1=$(val 'ros2_rmw_publish_total{host="e2e",domain_id="'${ROS_DOMAIN_ID}'",comm="talker",topic="/chatter"}'); sleep 3
@@ -308,7 +380,7 @@ function end_to_end () {
     local frame
     frame=$(ROS2EBPF_SOCKET=/tmp/r2e.sock ros2 ebpf monitor --once --interval 2)
     echo "$frame"
-    echo "$frame" | grep -q 'local: healthy 16/16 links' || { echo "FAIL monitor --once health line"; fail=1; }
+    echo "$frame" | grep -q 'local: healthy 17/17 links' || { echo "FAIL monitor --once health line"; fail=1; }
     echo "$frame" | grep -qE 'publisher +/chatter +5 +talker' || { echo "FAIL monitor --once talker row"; fail=1; }
     echo "$frame" | grep -qE 'subscription +/chatter +5 +listener' || { echo "FAIL monitor --once listener row"; fail=1; }
     ROS2EBPF_SOCKET=/tmp/r2e.sock ros2 ebpf monitor --once --view health | grep -q 'healthy: yes' || { echo "FAIL monitor --once health view"; fail=1; }
@@ -332,14 +404,22 @@ function end_to_end () {
     # reload nor on restart; a reload without a change keeps them. The talker publishes at 1 Hz.
     hcount() { val 'ros2_rmw_publish_period_seconds_count{host="e2e",domain_id="'${ROS_DOMAIN_ID}'",comm="talker",topic="/chatter"}'; }
     pcount() { val 'ros2_rmw_publish_total{host="e2e",domain_id="'${ROS_DOMAIN_ID}'",comm="talker",topic="/chatter"}'; }
-    local ctl="./install/bin/ros2ebpf-ctl -s /tmp/r2e.sock" h1 h2 p1 p2
+    # The goal duration histogram of an action has its own bounds (action_duration_buckets_seconds): a
+    # change of the publish bounds leaves it alone, a change of its own restarts it. A goal every 4 s.
+    acount() { val "ros2_rmw_action_goal_duration_seconds_count{host=\"e2e\",${act},side=\"server\"}"; }
+    local ctl="./install/bin/ros2ebpf-ctl -s /tmp/r2e.sock" h1 h2 p1 p2 a1 a2
     sleep 8
     h1=$(hcount); $ctl reload > /dev/null; h2=$(hcount)
     if [ -n "$h2" ] && [ "${h1:-0}" -ge 6 ] && [ "$h2" -ge "$h1" ]; then echo "PASS reload without a change keeps the histogram ($h1 -> $h2)"; else echo "FAIL reload without a change ($h1 -> $h2)"; fail=1; fi
-    h1=$(hcount); p1=$(pcount)
+    h1=$(hcount); p1=$(pcount); a1=$(acount)
     echo 'histogram_buckets_seconds: [0.5, 2]' >> /tmp/ci.yaml
-    $ctl reload > /dev/null; h2=$(hcount); p2=$(pcount)
+    $ctl reload > /dev/null; h2=$(hcount); p2=$(pcount); a2=$(acount)
     if [ -n "$h2" ] && [ "$h2" -le 2 ] && [ "$p2" -ge "$p1" ]; then echo "PASS reload with other bounds restarts the histogram ($h1 -> $h2), counter goes on ($p1 -> $p2)"; else echo "FAIL reload with other bounds (histogram $h1 -> $h2, counter $p1 -> $p2)"; fail=1; fi
+    if [ -n "$a2" ] && [ "${a1:-0}" -ge 2 ] && [ "$a2" -ge "$a1" ]; then echo "PASS reload with other publish bounds keeps the goal duration histogram ($a1 -> $a2)"; else echo "FAIL goal duration histogram after a change of the publish bounds ($a1 -> $a2)"; fail=1; fi
+    echo 'action_duration_buckets_seconds: [1, 3]' >> /tmp/ci.yaml
+    a1=$(acount); $ctl reload > /dev/null; a2=$(acount)
+    if [ -n "$a2" ] && [ "${a1:-0}" -ge 2 ] && [ "$a2" -le 1 ]; then echo "PASS reload with other action bounds restarts the goal duration histogram ($a1 -> $a2)"; else echo "FAIL reload with other action bounds ($a1 -> $a2)"; fail=1; fi
+    check "action: goal duration with the new bounds"    "^ros2_rmw_action_goal_duration_seconds_bucket\{host=\"e2e\",${act},side=\"server\",le=\"3\"\}"
     sleep 8
     h1=$(hcount); p1=$(pcount)
     stop_daemon

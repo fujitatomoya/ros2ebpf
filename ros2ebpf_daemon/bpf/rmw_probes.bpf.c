@@ -12,6 +12,12 @@
  * Hot path: one hash lookup + atomic add. Cold path (first sight of a
  * handle): read the identifier and the name from user memory, decide the
  * filter flags, create the entries, and tell the daemon about an unseen pid.
+ *
+ * Actions: rmw has none, an action is three services and two topics under
+ * <action>/_action/. The cold path recognises them by the end of the name
+ * (the role), and the service probes do a little more on the send_goal and
+ * get_result endpoints: whether the goal was accepted, the status of the
+ * result, and the time from the goal request to the result response.
  */
 #include "vmlinux_min.h"
 #include <bpf/bpf_helpers.h>
@@ -106,7 +112,8 @@ static __always_inline void self_inc(__u32 idx)
 struct take_args {
     __u64 handle;
     __u64 taken_ptr;
-    __u64 info_ptr;
+    __u64 info_ptr;                       /* rmw_message_info_t (topics) or rmw_service_info_t (services) */
+    __u64 msg_ptr;                        /* the request or response (services) */
 };
 
 struct {
@@ -115,6 +122,54 @@ struct {
     __type(key, __u64);
     __type(value, struct take_args);
 } take_args SEC(".maps");
+
+/* entry -> return scratch of rmw_send_request on a get_result client, keyed by pid_tgid */
+struct send_args {
+    __u64 handle;
+    __u64 seq_ptr;                        /* int64_t *sequence_id, filled by the call */
+    __u64 t0;                             /* start of the goal the result is requested for */
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 8192);
+    __type(key, __u64);
+    __type(value, struct send_args);
+} send_args SEC(".maps");
+
+/* The two maps below pair the request that starts a goal with the response that carries its
+ * result. They are state of the programs and not pinned: nothing outside reads them, and a goal
+ * that is running across a daemon restart is not timed. LRU: a goal without a result (rejected,
+ * never asked for, client gone) keeps its entry until it is the oldest. The tgid in the keys is
+ * the one of the initial namespace, which never leaves the programs. */
+struct goal_key {
+    __u32 tgid;
+    __u8  server;                         /* one process can hold the client and the server of an action */
+    __u8  pad[3];
+    __u8  goal_id[ROS2EBPF_GOAL_ID_LEN];
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 16384);
+    __type(key, struct goal_key);
+    __type(value, __u64);                 /* bpf_ktime_get_ns() of the goal request */
+} goals SEC(".maps");
+
+struct result_key {
+    __u32 tgid;
+    __u32 pad;
+    __u64 handle;                         /* the get_result client or service */
+    __s64 seq;                            /* rmw_request_id_t.sequence_number of the result request */
+    __u8  guid[ROS2EBPF_GUID_LEN];        /* rmw_request_id_t.writer_guid on the server, 0 on the client */
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 16384);
+    __type(key, struct result_key);
+    __type(value, __u64);                 /* start of the goal a pending result request is for */
+} result_reqs SEC(".maps");
 
 /* Initial value of an endpoint: too large for the stack with the histogram. Read-only on purpose:
  * uprobe programs can be preempted, so a per-CPU scratch value could be overwritten by another task
@@ -206,6 +261,43 @@ static __always_inline __u32 name_offset(const struct ros2ebpf_config *cfg, __u8
     return 0;
 }
 
+/* Does the name at `name` (user memory, `len` characters) end with `suf`, after at least one
+ * character? Read again from the process and not from the copy on the stack: a fixed size at a
+ * variable address is a helper call, on the stack it would be a variable-offset access. */
+static __always_inline int tail_is(const char *name, __u32 len, char *buf, const char *suf, const __u32 slen)
+{
+    if (len <= slen)
+        return 0;
+    if (bpf_probe_read_user(buf, slen, name + (len - slen)) != 0)
+        return 0;
+    for (__u32 i = 0; i < slen; i++)
+        if (buf[i] != suf[i])
+            return 0;
+    return 1;
+}
+#define TAIL_IS(name, len, buf, suf) tail_is(name, len, buf, suf, sizeof(suf) - 1)
+
+/* The role of an endpoint in an action, from the end of its name: enum ros2ebpf_action_role. */
+static __always_inline __u8 action_role(const char *name, __u32 len, __u8 kind)
+{
+    char buf[ROS2EBPF_SUFFIX_MAX];
+
+    if (kind == ROS2EBPF_KIND_CLIENT || kind == ROS2EBPF_KIND_SERVICE) {
+        if (TAIL_IS(name, len, buf, ROS2EBPF_SUFFIX_SEND_GOAL))
+            return ROS2EBPF_ROLE_SEND_GOAL;
+        if (TAIL_IS(name, len, buf, ROS2EBPF_SUFFIX_GET_RESULT))
+            return ROS2EBPF_ROLE_GET_RESULT;
+        if (TAIL_IS(name, len, buf, ROS2EBPF_SUFFIX_CANCEL_GOAL))
+            return ROS2EBPF_ROLE_CANCEL_GOAL;
+    } else {
+        if (TAIL_IS(name, len, buf, ROS2EBPF_SUFFIX_FEEDBACK))
+            return ROS2EBPF_ROLE_FEEDBACK;
+        if (TAIL_IS(name, len, buf, ROS2EBPF_SUFFIX_STATUS))
+            return ROS2EBPF_ROLE_STATUS;
+    }
+    return ROS2EBPF_ROLE_NONE;
+}
+
 /* Cold path. Returns the stats entry or NULL. */
 static __noinline struct ros2ebpf_endpoint_stats *
 first_sight(struct ros2ebpf_endpoint_key *key, __u8 kind, __u64 now)
@@ -229,10 +321,11 @@ first_sight(struct ros2ebpf_endpoint_key *key, __u8 kind, __u64 now)
         self_inc(ROS2EBPF_SC_ID_READ_FAIL);
     }
 
+    long n = 0;                               /* length of the name with its NUL */
     ptr = NULL;
     if (bpf_probe_read_user(&ptr, sizeof(ptr),
                             (void *)(key->handle + name_offset(cfg, kind))) != 0 ||
-        bpf_probe_read_user_str(info.name, sizeof(info.name), ptr) < 0) {
+        (n = bpf_probe_read_user_str(info.name, sizeof(info.name), ptr)) <= 0) {
         flags |= ROS2EBPF_F_NAME_FAIL;
         self_inc(ROS2EBPF_SC_NAME_READ_FAIL);
     }
@@ -241,6 +334,7 @@ first_sight(struct ros2ebpf_endpoint_key *key, __u8 kind, __u64 now)
         __u64 h = ros2ebpf_name_hash(info.name, sizeof(info.name));
         const __u32 *f = bpf_map_lookup_elem(&name_filter, &h);
         flags |= f ? *f : cfg->default_flags;
+        info.role = action_role(ptr, (__u32)n - 1, kind);
     }
     info.flags = (__u8)flags;
 
@@ -257,6 +351,7 @@ first_sight(struct ros2ebpf_endpoint_key *key, __u8 kind, __u64 now)
     if (st) {
         st->flags = flags;
         st->kind = kind;
+        st->role = info.role;
     }
     announce_pid(key->pid, now);
     return st;
@@ -282,32 +377,35 @@ lookup_or_create(__u64 handle, __u8 kind, __u64 now)
 _Static_assert((ROS2EBPF_HIST_BUCKETS & (ROS2EBPF_HIST_BUCKETS - 1)) == 0,
                "ROS2EBPF_HIST_BUCKETS must be a power of two");
 
-static __always_inline void record_interval(struct ros2ebpf_endpoint_stats *st, __u64 now)
+/* One sample of `dt` ns in the histogram of an endpoint: `n` finite bounds, bucket n is +Inf. */
+static __always_inline void hist_add(struct ros2ebpf_endpoint_stats *st, __u64 dt, const __u64 *bounds, __u32 n)
 {
-    __u64 last = st->last_ns;
-    st->last_ns = now;
-    if (!last || now <= last)
-        return;
-    __u64 dt = now - last;
     __sync_fetch_and_add(&st->period_sum_ns, dt);
-
-    __u32 zero = 0;
-    const struct ros2ebpf_config *cfg = bpf_map_lookup_elem(&config, &zero);
-    if (!cfg)
-        return;
-    __u32 n = cfg->nbuckets;
     if (n > ROS2EBPF_HIST_BUCKETS - 1)
         n = ROS2EBPF_HIST_BUCKETS - 1;
     __u32 b = n; /* +Inf */
     for (__u32 i = 0; i < ROS2EBPF_HIST_BUCKETS - 1; i++) {
         if (i >= n)
             break;
-        if (dt <= cfg->bounds_ns[i]) {
+        if (dt <= bounds[i]) {
             b = i;
             break;
         }
     }
     __sync_fetch_and_add(&st->hist[b & (ROS2EBPF_HIST_BUCKETS - 1)], 1);
+}
+
+static __always_inline void record_interval(struct ros2ebpf_endpoint_stats *st, __u64 now)
+{
+    __u64 last = st->last_ns;
+    st->last_ns = now;
+    if (!last || now <= last)
+        return;
+    __u32 zero = 0;
+    const struct ros2ebpf_config *cfg = bpf_map_lookup_elem(&config, &zero);
+    if (!cfg)
+        return;
+    hist_add(st, now - last, cfg->bounds_ns, cfg->nbuckets);
 }
 
 /* ---- publishers --------------------------------------------------------- */
@@ -332,10 +430,10 @@ int BPF_UPROBE(rmw_publish_loaned_enter) { return on_publish(ctx); }
 
 /* ---- takes (uretprobe: only count when taken == true) ------------------- */
 
-static __always_inline int save_take_args(__u64 handle, __u64 taken_ptr, __u64 info_ptr)
+static __always_inline int save_take_args(__u64 handle, __u64 taken_ptr, __u64 info_ptr, __u64 msg_ptr)
 {
     __u64 tid = bpf_get_current_pid_tgid();
-    struct take_args a = { .handle = handle, .taken_ptr = taken_ptr, .info_ptr = info_ptr };
+    struct take_args a = { .handle = handle, .taken_ptr = taken_ptr, .info_ptr = info_ptr, .msg_ptr = msg_ptr };
     bpf_map_update_elem(&take_args, &tid, &a, BPF_ANY);
     return 0;
 }
@@ -345,31 +443,42 @@ SEC("uprobe/rmw_take_with_info")
 int BPF_UPROBE(rmw_take_with_info_enter)
 {
     return save_take_args((__u64)PT_REGS_PARM1(ctx), (__u64)PT_REGS_PARM3(ctx),
-                          (__u64)PT_REGS_PARM4(ctx));
+                          (__u64)PT_REGS_PARM4(ctx), 0);
 }
 
-static __always_inline int on_take_return(struct pt_regs *ctx, __u8 kind, int secondary)
+/* Return of a take: the endpoint when the call returned RMW_RET_OK with *taken == true, with the
+ * arguments saved at entry in `args` and the time in `now`. NULL otherwise. */
+static __always_inline struct ros2ebpf_endpoint_stats *
+taken_endpoint(struct pt_regs *ctx, __u8 kind, struct take_args *args, __u64 *now)
 {
     __u64 tid = bpf_get_current_pid_tgid();
     struct take_args *a = bpf_map_lookup_elem(&take_args, &tid);
     if (!a)
-        return 0;
-    struct take_args args = *a;
+        return NULL;
+    *args = *a;
     bpf_map_delete_elem(&take_args, &tid);
 
     if ((int)PT_REGS_RC(ctx) != 0)           /* RMW_RET_OK == 0 */
-        return 0;
+        return NULL;
     bool taken = false;
-    if (bpf_probe_read_user(&taken, sizeof(taken), (void *)args.taken_ptr) != 0 || !taken)
-        return 0;
+    if (bpf_probe_read_user(&taken, sizeof(taken), (void *)args->taken_ptr) != 0 || !taken)
+        return NULL;
 
-    __u64 now = bpf_ktime_get_ns();
-    struct ros2ebpf_endpoint_stats *st = lookup_or_create(args.handle, kind, now);
+    *now = bpf_ktime_get_ns();
+    return lookup_or_create(args->handle, kind, *now);
+}
+
+SEC("uretprobe/rmw_take_with_info")
+int BPF_URETPROBE(rmw_take_with_info_exit)
+{
+    struct take_args args;
+    __u64 now;
+    struct ros2ebpf_endpoint_stats *st = taken_endpoint(ctx, ROS2EBPF_KIND_SUBSCRIPTION, &args, &now);
     if (!st)
         return 0;
-    __sync_fetch_and_add(secondary ? &st->count2 : &st->count, 1);
+    __sync_fetch_and_add(&st->count, 1);
 
-    if (kind == ROS2EBPF_KIND_SUBSCRIPTION && (st->flags & ROS2EBPF_F_SEQ_GAP) && args.info_ptr) {
+    if ((st->flags & ROS2EBPF_F_SEQ_GAP) && args.info_ptr) {
         __u32 zero = 0;
         const struct ros2ebpf_config *cfg = bpf_map_lookup_elem(&config, &zero);
         if (!cfg)
@@ -390,61 +499,238 @@ static __always_inline int on_take_return(struct pt_regs *ctx, __u8 kind, int se
     return 0;
 }
 
-SEC("uretprobe/rmw_take_with_info")
-int BPF_URETPROBE(rmw_take_with_info_exit)
+/* ---- actions ------------------------------------------------------------ */
+
+/*
+ * What the programs know about the messages of an action, from the layout rosidl gives every
+ * action (rosidl_parser, definition.Action): the first member of the SendGoal request and of
+ * the GetResult request is `goal_id` (unique_identifier_msgs/msg/UUID, 16 bytes), the first
+ * member of the SendGoal response is `bool accepted`, and the first member of the GetResult
+ * response is `int8 status` (action_msgs/msg/GoalStatus). The C struct and the C++ struct have
+ * them at offset 0, so the pointer rmw gets is enough, whatever the client library.
+ */
+
+static __always_inline int goal_key_fill(struct goal_key *k, __u64 request, __u8 server)
 {
-    return on_take_return(ctx, ROS2EBPF_KIND_SUBSCRIPTION, 0);
+    k->tgid = (__u32)(bpf_get_current_pid_tgid() >> 32);
+    k->server = server;
+    return bpf_probe_read_user(k->goal_id, sizeof(k->goal_id), (void *)request);
+}
+
+/* A SendGoal request went out (client) or came in (server): the goal starts now. */
+static __always_inline void goal_begin(__u64 request, __u8 server, __u64 now)
+{
+    struct goal_key k = {};
+    if (goal_key_fill(&k, request, server) == 0)
+        bpf_map_update_elem(&goals, &k, &now, BPF_ANY);
+}
+
+/* Start of the goal a GetResult request asks for, 0 when this process did not see it start. */
+static __always_inline __u64 goal_start(__u64 request, __u8 server)
+{
+    struct goal_key k = {};
+    if (goal_key_fill(&k, request, server) != 0)
+        return 0;
+    __u64 *t0 = bpf_map_lookup_elem(&goals, &k);
+    return t0 ? *t0 : 0;
+}
+
+/* A SendGoal response: accepted or rejected. */
+static __always_inline void goal_answered(struct ros2ebpf_endpoint_stats *st, __u64 response)
+{
+    __u8 accepted = 0;
+    if (bpf_probe_read_user(&accepted, sizeof(accepted), (void *)response) != 0)
+        return;
+    __sync_fetch_and_add(&st->action[accepted ? ROS2EBPF_AC_GOAL_ACCEPTED : ROS2EBPF_AC_GOAL_REJECTED], 1);
+}
+
+/* A GetResult response: count its status. Returns 1 when the goal reached a final state. */
+static __always_inline int result_status(struct ros2ebpf_endpoint_stats *st, __u64 response)
+{
+    __s8 status = 0;                          /* action_msgs/msg/GoalStatus */
+    __u32 idx = ROS2EBPF_AC_RESULT_UNKNOWN;
+    if (bpf_probe_read_user(&status, sizeof(status), (void *)response) != 0)
+        return 0;
+    if (status == 4)
+        idx = ROS2EBPF_AC_RESULT_SUCCEEDED;
+    else if (status == 5)
+        idx = ROS2EBPF_AC_RESULT_CANCELED;
+    else if (status == 6)
+        idx = ROS2EBPF_AC_RESULT_ABORTED;
+    __sync_fetch_and_add(&st->action[idx & (ROS2EBPF_AC_COUNT - 1)], 1);
+    return idx != ROS2EBPF_AC_RESULT_UNKNOWN;
+}
+
+/* The response to the result request `k`: one sample of the time since the goal request, when
+ * the goal reached a final state (a response with another status says nothing about the goal). */
+static __always_inline void result_duration(struct ros2ebpf_endpoint_stats *st, const struct result_key *k,
+                                            const struct ros2ebpf_config *cfg, __u64 now, int final)
+{
+    __u64 *t0p = bpf_map_lookup_elem(&result_reqs, k);
+    if (!t0p)
+        return;
+    __u64 t0 = *t0p;
+    bpf_map_delete_elem(&result_reqs, k);
+    if (final && now > t0)
+        hist_add(st, now - t0, cfg->action_bounds_ns, cfg->action_nbuckets);
 }
 
 /* ---- services ----------------------------------------------------------- */
 
-/* rmw_send_request(client, request, sequence_id) */
+/* rmw_send_request(client, request, int64_t *sequence_id) */
 SEC("uprobe/rmw_send_request")
 int BPF_UPROBE(rmw_send_request_enter)
 {
     __u64 now = bpf_ktime_get_ns();
-    struct ros2ebpf_endpoint_stats *st =
-        lookup_or_create((__u64)PT_REGS_PARM1(ctx), ROS2EBPF_KIND_CLIENT, now);
-    if (st)
-        __sync_fetch_and_add(&st->count, 1);
+    __u64 handle = (__u64)PT_REGS_PARM1(ctx);
+    struct ros2ebpf_endpoint_stats *st = lookup_or_create(handle, ROS2EBPF_KIND_CLIENT, now);
+    if (!st)
+        return 0;
+    __sync_fetch_and_add(&st->count, 1);
+
+    if (st->role == ROS2EBPF_ROLE_SEND_GOAL) {
+        goal_begin((__u64)PT_REGS_PARM2(ctx), 0, now);
+    } else if (st->role == ROS2EBPF_ROLE_GET_RESULT) {
+        /* the response is matched by the sequence number of this request, known at return */
+        struct send_args a = { .handle = handle, .seq_ptr = (__u64)PT_REGS_PARM3(ctx) };
+        a.t0 = goal_start((__u64)PT_REGS_PARM2(ctx), 0);
+        if (a.t0) {
+            __u64 tid = bpf_get_current_pid_tgid();
+            bpf_map_update_elem(&send_args, &tid, &a, BPF_ANY);
+        }
+    }
     return 0;
 }
 
-/* rmw_take_response(client, request_header, response, bool *taken) */
+SEC("uretprobe/rmw_send_request")
+int BPF_URETPROBE(rmw_send_request_exit)
+{
+    __u64 tid = bpf_get_current_pid_tgid();
+    struct send_args *a = bpf_map_lookup_elem(&send_args, &tid);
+    if (!a)
+        return 0;                            /* not a result request of a goal seen starting */
+    struct send_args args = *a;
+    bpf_map_delete_elem(&send_args, &tid);
+
+    if ((int)PT_REGS_RC(ctx) != 0)
+        return 0;
+    struct result_key k = {};
+    k.tgid = (__u32)(tid >> 32);
+    k.handle = args.handle;
+    if (bpf_probe_read_user(&k.seq, sizeof(k.seq), (void *)args.seq_ptr) != 0)
+        return 0;
+    bpf_map_update_elem(&result_reqs, &k, &args.t0, BPF_ANY);
+    return 0;
+}
+
+/* rmw_take_response(client, rmw_service_info_t *request_header, response, bool *taken) */
 SEC("uprobe/rmw_take_response")
 int BPF_UPROBE(rmw_take_response_enter)
 {
-    return save_take_args((__u64)PT_REGS_PARM1(ctx), (__u64)PT_REGS_PARM4(ctx), 0);
+    return save_take_args((__u64)PT_REGS_PARM1(ctx), (__u64)PT_REGS_PARM4(ctx),
+                          (__u64)PT_REGS_PARM2(ctx), (__u64)PT_REGS_PARM3(ctx));
 }
 
 SEC("uretprobe/rmw_take_response")
 int BPF_URETPROBE(rmw_take_response_exit)
 {
-    return on_take_return(ctx, ROS2EBPF_KIND_CLIENT, 1);
+    struct take_args args;
+    __u64 now;
+    struct ros2ebpf_endpoint_stats *st = taken_endpoint(ctx, ROS2EBPF_KIND_CLIENT, &args, &now);
+    if (!st)
+        return 0;
+    __sync_fetch_and_add(&st->count2, 1);
+
+    if (st->role == ROS2EBPF_ROLE_SEND_GOAL) {
+        goal_answered(st, args.msg_ptr);
+    } else if (st->role == ROS2EBPF_ROLE_GET_RESULT) {
+        int final = result_status(st, args.msg_ptr);
+        __u32 zero = 0;
+        const struct ros2ebpf_config *cfg = bpf_map_lookup_elem(&config, &zero);
+        if (!cfg)
+            return 0;
+        struct result_key k = {};
+        k.tgid = (__u32)(bpf_get_current_pid_tgid() >> 32);
+        k.handle = args.handle;
+        if (bpf_probe_read_user(&k.seq, sizeof(k.seq),
+                                (void *)(args.info_ptr + cfg->svcinfo_off_reqid + cfg->reqid_off_seq)) != 0)
+            return 0;
+        result_duration(st, &k, cfg, now, final);
+    }
+    return 0;
 }
 
-/* rmw_take_request(service, request_header, request, bool *taken) */
+/* The key of a result request on the server: the rmw_request_id_t at `reqid` tells the clients
+ * and their requests apart. */
+static __always_inline int server_result_key(struct result_key *k, __u64 handle, __u64 reqid,
+                                             const struct ros2ebpf_config *cfg)
+{
+    k->tgid = (__u32)(bpf_get_current_pid_tgid() >> 32);
+    k->handle = handle;
+    if (bpf_probe_read_user(k->guid, sizeof(k->guid), (void *)reqid) != 0)
+        return -1;
+    return bpf_probe_read_user(&k->seq, sizeof(k->seq), (void *)(reqid + cfg->reqid_off_seq));
+}
+
+/* rmw_take_request(service, rmw_service_info_t *request_header, request, bool *taken) */
 SEC("uprobe/rmw_take_request")
 int BPF_UPROBE(rmw_take_request_enter)
 {
-    return save_take_args((__u64)PT_REGS_PARM1(ctx), (__u64)PT_REGS_PARM4(ctx), 0);
+    return save_take_args((__u64)PT_REGS_PARM1(ctx), (__u64)PT_REGS_PARM4(ctx),
+                          (__u64)PT_REGS_PARM2(ctx), (__u64)PT_REGS_PARM3(ctx));
 }
 
 SEC("uretprobe/rmw_take_request")
 int BPF_URETPROBE(rmw_take_request_exit)
 {
-    return on_take_return(ctx, ROS2EBPF_KIND_SERVICE, 0);
+    struct take_args args;
+    __u64 now;
+    struct ros2ebpf_endpoint_stats *st = taken_endpoint(ctx, ROS2EBPF_KIND_SERVICE, &args, &now);
+    if (!st)
+        return 0;
+    __sync_fetch_and_add(&st->count, 1);
+
+    if (st->role == ROS2EBPF_ROLE_SEND_GOAL) {
+        goal_begin(args.msg_ptr, 1, now);
+    } else if (st->role == ROS2EBPF_ROLE_GET_RESULT) {
+        /* the server answers when the goal is done: remember which goal this request is for */
+        __u64 t0 = goal_start(args.msg_ptr, 1);
+        if (!t0)
+            return 0;
+        __u32 zero = 0;
+        const struct ros2ebpf_config *cfg = bpf_map_lookup_elem(&config, &zero);
+        if (!cfg)
+            return 0;
+        struct result_key k = {};
+        if (server_result_key(&k, args.handle, args.info_ptr + cfg->svcinfo_off_reqid, cfg) == 0)
+            bpf_map_update_elem(&result_reqs, &k, &t0, BPF_ANY);
+    }
+    return 0;
 }
 
-/* rmw_send_response(service, request_header, response) */
+/* rmw_send_response(service, rmw_request_id_t *request_header, response) */
 SEC("uprobe/rmw_send_response")
 int BPF_UPROBE(rmw_send_response_enter)
 {
     __u64 now = bpf_ktime_get_ns();
-    struct ros2ebpf_endpoint_stats *st =
-        lookup_or_create((__u64)PT_REGS_PARM1(ctx), ROS2EBPF_KIND_SERVICE, now);
-    if (st)
-        __sync_fetch_and_add(&st->count2, 1);
+    __u64 handle = (__u64)PT_REGS_PARM1(ctx);
+    struct ros2ebpf_endpoint_stats *st = lookup_or_create(handle, ROS2EBPF_KIND_SERVICE, now);
+    if (!st)
+        return 0;
+    __sync_fetch_and_add(&st->count2, 1);
+
+    if (st->role == ROS2EBPF_ROLE_SEND_GOAL) {
+        goal_answered(st, (__u64)PT_REGS_PARM3(ctx));
+    } else if (st->role == ROS2EBPF_ROLE_GET_RESULT) {
+        int final = result_status(st, (__u64)PT_REGS_PARM3(ctx));
+        __u32 zero = 0;
+        const struct ros2ebpf_config *cfg = bpf_map_lookup_elem(&config, &zero);
+        if (!cfg)
+            return 0;
+        struct result_key k = {};
+        if (server_result_key(&k, handle, (__u64)PT_REGS_PARM2(ctx), cfg) == 0)
+            result_duration(st, &k, cfg, now, final);
+    }
     return 0;
 }
 

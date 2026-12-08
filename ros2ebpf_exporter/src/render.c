@@ -7,6 +7,10 @@
  * Endpoints that share a label set (two publishers of one topic in one
  * process, or two processes with the same comm) are summed, so every
  * emitted series is unique.
+ *
+ * The endpoints of an action (maps.h, enum ros2ebpf_action_role) are
+ * exported twice: as the topic or service they are for rmw, and in the
+ * ros2_rmw_action_* series with the action name in `action`.
  */
 #include <errno.h>
 #include <stdio.h>
@@ -16,6 +20,7 @@
 
 struct series_key {
     __u32 kind;
+    __u32 role;                             /* action series only, 0 in the topic / service series */
     __u32 domain_id;
     char comm[ROS2EBPF_COMM_LEN];
     char name[ROS2EBPF_NAME_LEN];
@@ -26,7 +31,38 @@ struct series {
     struct series_key key;
     __u64 count, count2, seq_gaps, seq_lost, period_sum_ns;
     __u64 hist[ROS2EBPF_HIST_BUCKETS];
+    __u64 action[ROS2EBPF_AC_COUNT];
 };
+
+static const char *const action_suffix[ROS2EBPF_ROLE_COUNT] = {
+    [ROS2EBPF_ROLE_SEND_GOAL]   = ROS2EBPF_SUFFIX_SEND_GOAL,
+    [ROS2EBPF_ROLE_CANCEL_GOAL] = ROS2EBPF_SUFFIX_CANCEL_GOAL,
+    [ROS2EBPF_ROLE_GET_RESULT]  = ROS2EBPF_SUFFIX_GET_RESULT,
+    [ROS2EBPF_ROLE_FEEDBACK]    = ROS2EBPF_SUFFIX_FEEDBACK,
+    [ROS2EBPF_ROLE_STATUS]      = ROS2EBPF_SUFFIX_STATUS,
+};
+
+/* `call` label of the three services of an action */
+static const char *const action_call[ROS2EBPF_ROLE_COUNT] = {
+    [ROS2EBPF_ROLE_SEND_GOAL]   = "send_goal",
+    [ROS2EBPF_ROLE_CANCEL_GOAL] = "cancel_goal",
+    [ROS2EBPF_ROLE_GET_RESULT]  = "get_result",
+};
+
+/* Length of the action name in the name of an endpoint with this role and kind, 0 when the
+ * endpoint is not the one of an action (the probe decides the role, this checks it). */
+static size_t action_name_len(const char *name, __u32 role, __u32 kind)
+{
+    if (role == ROS2EBPF_ROLE_NONE || role >= ROS2EBPF_ROLE_COUNT)
+        return 0;
+    int service = kind == ROS2EBPF_KIND_CLIENT || kind == ROS2EBPF_KIND_SERVICE;
+    if (service != (action_call[role] != NULL))
+        return 0;
+    size_t len = strlen(name), sl = strlen(action_suffix[role]);
+    if (len <= sl || strcmp(name + len - sl, action_suffix[role]))
+        return 0;
+    return len - sl;
+}
 
 static int cmp_pid(const void *a, const void *b)
 {
@@ -38,6 +74,31 @@ static int cmp_series(const void *a, const void *b)
 {
     return memcmp(&((const struct series *)a)->key, &((const struct series *)b)->key,
                   sizeof(struct series_key));
+}
+
+/* Sorts the series and sums those with the same key. Returns how many are left. */
+static size_t merge_series(struct series *ser, size_t n)
+{
+    if (n < 2)
+        return n;
+    qsort(ser, n, sizeof(*ser), cmp_series);
+    size_t w = 0;
+    for (size_t r = 1; r < n; r++) {
+        if (cmp_series(&ser[w], &ser[r]) == 0) {
+            ser[w].count += ser[r].count;
+            ser[w].count2 += ser[r].count2;
+            ser[w].seq_gaps += ser[r].seq_gaps;
+            ser[w].seq_lost += ser[r].seq_lost;
+            ser[w].period_sum_ns += ser[r].period_sum_ns;
+            for (int k = 0; k < ROS2EBPF_HIST_BUCKETS; k++)
+                ser[w].hist[k] += ser[r].hist[k];
+            for (int k = 0; k < ROS2EBPF_AC_COUNT; k++)
+                ser[w].action[k] += ser[r].action[k];
+        } else {
+            ser[++w] = ser[r];
+        }
+    }
+    return w + 1;
 }
 
 static const struct ros2ebpf_process_entry *
@@ -120,6 +181,140 @@ static void fmt_seconds(char *out, size_t n, __u64 ns)
     snprintf(out, n, "%.9g", (double)ns / 1e9);
 }
 
+/* The _bucket, _sum and _count lines of one histogram series: `nb` finite bounds, bucket nb is
+ * +Inf; `extra` is appended to the labels (",side=\"client\"") or NULL. */
+static int histogram_series(struct ros2ebpf_buf *b, const struct ros2ebpf_export_opts *o,
+                            const struct series *x, const char *m, const char *name_label,
+                            const char *extra, const __u64 *bounds, __u32 nb)
+{
+    int rc = 0;
+    __u64 cum = 0;
+    if (!extra)
+        extra = "";
+    if (nb > ROS2EBPF_HIST_BUCKETS - 1)
+        nb = ROS2EBPF_HIST_BUCKETS - 1;
+    for (__u32 k = 0; k <= nb && !rc; k++) {
+        cum += x->hist[k];
+        char le[32];
+        if (k < nb)
+            fmt_seconds(le, sizeof(le), bounds[k]);
+        else
+            snprintf(le, sizeof(le), "+Inf");
+        rc = ros2ebpf_buf_printf(b, "%s_bucket", m);
+        rc = rc ?: labels(b, o, x, name_label);
+        b->len--;
+        rc = rc ?: ros2ebpf_buf_printf(b, "%s,le=\"%s\"} %llu\n", extra, le, (unsigned long long)cum);
+    }
+    char sum[32];
+    fmt_seconds(sum, sizeof(sum), x->period_sum_ns);
+    rc = rc ?: ros2ebpf_buf_printf(b, "%s_sum", m);
+    rc = rc ?: labels(b, o, x, name_label);
+    b->len--;
+    rc = rc ?: ros2ebpf_buf_printf(b, "%s} %s\n", extra, sum);
+    rc = rc ?: ros2ebpf_buf_printf(b, "%s_count", m);
+    rc = rc ?: labels(b, o, x, name_label);
+    b->len--;
+    return rc ?: ros2ebpf_buf_printf(b, "%s} %llu\n", extra, (unsigned long long)cum);
+}
+
+/* One line of an action series: metric{...,action="..",<extra>} value */
+static int action_line(struct ros2ebpf_buf *b, const struct ros2ebpf_export_opts *o,
+                       const struct series *x, const char *metric, const char *extra, __u64 value)
+{
+    int rc = ros2ebpf_buf_append(b, metric, strlen(metric));
+    rc = rc ?: labels(b, o, x, "action");
+    b->len--;
+    return rc ?: ros2ebpf_buf_printf(b, "%s} %llu\n", extra, (unsigned long long)value);
+}
+
+static const char *side_of(__u32 kind)
+{
+    return kind == ROS2EBPF_KIND_CLIENT || kind == ROS2EBPF_KIND_SUBSCRIPTION ? "client" : "server";
+}
+
+/* The ros2_rmw_action_* series, from the endpoints that are part of an action (`act`: one
+ * series per action, role, kind and process label set, `action` in key.name). */
+static int action_blocks(struct ros2ebpf_buf *b, const struct ros2ebpf_export_opts *o,
+                         const struct ros2ebpf_snapshot *s, const struct series *act, size_t n)
+{
+    char extra[96];
+    int rc = header(b, "ros2_rmw_action_request_total", "counter",
+                    "Requests of the services of an action (call: send_goal, cancel_goal, get_result): "
+                    "side=client counts rmw_send_request, side=server counts taken rmw_take_request.");
+    for (size_t i = 0; i < n && !rc; i++) {
+        if (!action_call[act[i].key.role])
+            continue;
+        snprintf(extra, sizeof(extra), ",call=\"%s\",side=\"%s\"", action_call[act[i].key.role], side_of(act[i].key.kind));
+        rc = action_line(b, o, &act[i], "ros2_rmw_action_request_total", extra, act[i].count);
+    }
+    rc = rc ?: header(b, "ros2_rmw_action_response_total", "counter",
+                      "Responses of the services of an action: side=server counts rmw_send_response, "
+                      "side=client counts taken rmw_take_response.");
+    for (size_t i = 0; i < n && !rc; i++) {
+        if (!action_call[act[i].key.role])
+            continue;
+        snprintf(extra, sizeof(extra), ",call=\"%s\",side=\"%s\"", action_call[act[i].key.role], side_of(act[i].key.kind));
+        rc = action_line(b, o, &act[i], "ros2_rmw_action_response_total", extra, act[i].count2);
+    }
+
+    rc = rc ?: header(b, "ros2_rmw_action_goal_total", "counter",
+                      "Goals answered by the action server, by the `accepted` field of the send_goal response "
+                      "(side=server: sent, side=client: taken).");
+    for (size_t i = 0; i < n && !rc; i++) {
+        if (act[i].key.role != ROS2EBPF_ROLE_SEND_GOAL)
+            continue;
+        snprintf(extra, sizeof(extra), ",side=\"%s\",accepted=\"true\"", side_of(act[i].key.kind));
+        rc = action_line(b, o, &act[i], "ros2_rmw_action_goal_total", extra, act[i].action[ROS2EBPF_AC_GOAL_ACCEPTED]);
+        snprintf(extra, sizeof(extra), ",side=\"%s\",accepted=\"false\"", side_of(act[i].key.kind));
+        rc = rc ?: action_line(b, o, &act[i], "ros2_rmw_action_goal_total", extra, act[i].action[ROS2EBPF_AC_GOAL_REJECTED]);
+    }
+
+    rc = rc ?: header(b, "ros2_rmw_action_result_total", "counter",
+                      "Results by the `status` field of the get_result response (side=server: sent, side=client: taken); "
+                      "unknown: the server no longer has the goal.");
+    static const struct { int idx; const char *status; } results[] = {
+        { ROS2EBPF_AC_RESULT_SUCCEEDED, "succeeded" }, { ROS2EBPF_AC_RESULT_CANCELED, "canceled" },
+        { ROS2EBPF_AC_RESULT_ABORTED, "aborted" }, { ROS2EBPF_AC_RESULT_UNKNOWN, "unknown" },
+    };
+    for (size_t i = 0; i < n && !rc; i++) {
+        if (act[i].key.role != ROS2EBPF_ROLE_GET_RESULT)
+            continue;
+        for (size_t k = 0; k < sizeof(results) / sizeof(results[0]) && !rc; k++) {
+            snprintf(extra, sizeof(extra), ",side=\"%s\",status=\"%s\"", side_of(act[i].key.kind), results[k].status);
+            rc = action_line(b, o, &act[i], "ros2_rmw_action_result_total", extra, act[i].action[results[k].idx]);
+        }
+    }
+
+    rc = rc ?: header(b, "ros2_rmw_action_goal_duration_seconds", "histogram",
+                      "Time from the send_goal request to the get_result response of the same goal, for results "
+                      "with a final status (side=client: sent to taken, side=server: taken to sent).");
+    for (size_t i = 0; i < n && !rc; i++) {
+        if (act[i].key.role != ROS2EBPF_ROLE_GET_RESULT)
+            continue;
+        snprintf(extra, sizeof(extra), ",side=\"%s\"", side_of(act[i].key.kind));
+        rc = histogram_series(b, o, &act[i], "ros2_rmw_action_goal_duration_seconds", "action", extra,
+                              s->config.action_bounds_ns, s->config_ok ? s->config.action_nbuckets : 0);
+    }
+
+    rc = rc ?: header(b, "ros2_rmw_action_feedback_total", "counter",
+                      "Feedback messages of an action: side=server counts publishes, side=client counts takes.");
+    for (size_t i = 0; i < n && !rc; i++) {
+        if (act[i].key.role != ROS2EBPF_ROLE_FEEDBACK)
+            continue;
+        snprintf(extra, sizeof(extra), ",side=\"%s\"", side_of(act[i].key.kind));
+        rc = action_line(b, o, &act[i], "ros2_rmw_action_feedback_total", extra, act[i].count);
+    }
+    rc = rc ?: header(b, "ros2_rmw_action_status_total", "counter",
+                      "Goal status array messages of an action: side=server counts publishes, side=client counts takes.");
+    for (size_t i = 0; i < n && !rc; i++) {
+        if (act[i].key.role != ROS2EBPF_ROLE_STATUS)
+            continue;
+        snprintf(extra, sizeof(extra), ",side=\"%s\"", side_of(act[i].key.kind));
+        rc = action_line(b, o, &act[i], "ros2_rmw_action_status_total", extra, act[i].count);
+    }
+    return rc;
+}
+
 int ros2ebpf_render(const struct ros2ebpf_snapshot *s, const struct ros2ebpf_export_opts *o,
                     struct ros2ebpf_buf *b)
 {
@@ -137,12 +332,14 @@ int ros2ebpf_render(const struct ros2ebpf_snapshot *s, const struct ros2ebpf_exp
         qsort(procs, s->n_processes, sizeof(*procs), cmp_pid);
     }
 
-    struct series *ser = calloc(s->n_endpoints ? s->n_endpoints : 1, sizeof(*ser));
+    /* topic / service series, then the action series of the endpoints that belong to an action */
+    struct series *ser = calloc(2 * (s->n_endpoints ? s->n_endpoints : 1), sizeof(*ser));
     if (!ser) {
         free(procs);
         return -ENOMEM;
     }
-    size_t n = 0, unresolved = 0, name_failed = 0;
+    struct series *act = ser + (s->n_endpoints ? s->n_endpoints : 1);
+    size_t n = 0, n_act = 0, unresolved = 0, name_failed = 0;
     __u32 unknown_rmw_pids[256];
     size_t n_unknown_rmw = 0;
 
@@ -184,27 +381,20 @@ int ros2ebpf_render(const struct ros2ebpf_snapshot *s, const struct ros2ebpf_exp
         x->seq_lost = e->stats.seq_lost;
         x->period_sum_ns = e->stats.period_sum_ns;
         memcpy(x->hist, e->stats.hist, sizeof(x->hist));
+        memcpy(x->action, e->stats.action, sizeof(x->action));
+
+        size_t alen = action_name_len(x->key.name, e->info.role, e->info.kind);
+        if (alen) {
+            struct series *a = &act[n_act++];
+            *a = *x;
+            a->key.role = e->info.role;
+            memset(a->key.name + alen, 0, sizeof(a->key.name) - alen);
+        }
     }
     free(procs);
 
-    if (n > 1) {
-        qsort(ser, n, sizeof(*ser), cmp_series);
-        size_t w = 0;
-        for (size_t r = 1; r < n; r++) {
-            if (cmp_series(&ser[w], &ser[r]) == 0) {
-                ser[w].count += ser[r].count;
-                ser[w].count2 += ser[r].count2;
-                ser[w].seq_gaps += ser[r].seq_gaps;
-                ser[w].seq_lost += ser[r].seq_lost;
-                ser[w].period_sum_ns += ser[r].period_sum_ns;
-                for (int k = 0; k < ROS2EBPF_HIST_BUCKETS; k++)
-                    ser[w].hist[k] += ser[r].hist[k];
-            } else {
-                ser[++w] = ser[r];
-            }
-        }
-        n = w + 1;
-    }
+    n = merge_series(ser, n);
+    n_act = merge_series(act, n_act);
 
     /* ---- endpoint counters ---- */
     rc = rc ?: counter_block(b, o, ser, n, ROS2EBPF_KIND_PUBLISHER, 0, "ros2_rmw_publish_total",
@@ -215,35 +405,10 @@ int ros2ebpf_render(const struct ros2ebpf_snapshot *s, const struct ros2ebpf_exp
         const char *m = "ros2_rmw_publish_period_seconds";
         rc = rc ?: header(b, m, "histogram",
                           "Interval between consecutive publishes of the same publisher.");
-        __u32 nb = s->config_ok ? s->config.nbuckets : 0;
-        if (nb > ROS2EBPF_HIST_BUCKETS - 1)
-            nb = ROS2EBPF_HIST_BUCKETS - 1;
-        for (size_t i = 0; i < n && !rc; i++) {
-            const struct series *x = &ser[i];
-            if (x->key.kind != ROS2EBPF_KIND_PUBLISHER)
-                continue;
-            __u64 cum = 0;
-            for (__u32 k = 0; k <= nb && !rc; k++) {
-                cum += x->hist[k];
-                char le[32];
-                if (k < nb)
-                    fmt_seconds(le, sizeof(le), s->config.bounds_ns[k]);
-                else
-                    snprintf(le, sizeof(le), "+Inf");
-                rc = ros2ebpf_buf_printf(b, "%s_bucket", m);
-                rc = rc ?: labels(b, o, x, "topic");
-                b->len--;
-                rc = rc ?: ros2ebpf_buf_printf(b, ",le=\"%s\"} %llu\n", le, (unsigned long long)cum);
-            }
-            char sum[32];
-            fmt_seconds(sum, sizeof(sum), x->period_sum_ns);
-            rc = rc ?: ros2ebpf_buf_printf(b, "%s_sum", m);
-            rc = rc ?: labels(b, o, x, "topic");
-            rc = rc ?: ros2ebpf_buf_printf(b, " %s\n", sum);
-            rc = rc ?: ros2ebpf_buf_printf(b, "%s_count", m);
-            rc = rc ?: labels(b, o, x, "topic");
-            rc = rc ?: ros2ebpf_buf_printf(b, " %llu\n", (unsigned long long)cum);
-        }
+        for (size_t i = 0; i < n && !rc; i++)
+            if (ser[i].key.kind == ROS2EBPF_KIND_PUBLISHER)
+                rc = histogram_series(b, o, &ser[i], m, "topic", NULL, s->config.bounds_ns,
+                                      s->config_ok ? s->config.nbuckets : 0);
     }
 
     rc = rc ?: counter_block(b, o, ser, n, ROS2EBPF_KIND_SUBSCRIPTION, 0, "ros2_rmw_take_total",
@@ -302,6 +467,9 @@ int ros2ebpf_render(const struct ros2ebpf_snapshot *s, const struct ros2ebpf_exp
             rc = rc ?: ros2ebpf_buf_printf(b, ",side=\"server\"} %llu\n", (unsigned long long)x->count2);
         }
     }
+
+    /* ---- actions ---- */
+    rc = rc ?: action_blocks(b, o, s, act, n_act);
     free(ser);
 
     /* ---- UDP drops ---- */

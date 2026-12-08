@@ -25,10 +25,14 @@ cat > "$TMP/off.c" <<'C'
 #include <rmw/types.h>
 int main(void) {
   printf("pub.topic_name=%zu\nsub.topic_name=%zu\nclient.service_name=%zu\nservice.service_name=%zu\n"
-         "message_info.publication_sequence_number=%zu\nsizeof(rmw_message_info_t)=%zu\n",
+         "message_info.publication_sequence_number=%zu\nsizeof(rmw_message_info_t)=%zu\n"
+         "service_info.request_id=%zu\nrequest_id.sequence_number=%zu\n"
+         "sizeof(request_id.writer_guid)=%zu\n",
          offsetof(rmw_publisher_t, topic_name), offsetof(rmw_subscription_t, topic_name),
          offsetof(rmw_client_t, service_name), offsetof(rmw_service_t, service_name),
-         offsetof(rmw_message_info_t, publication_sequence_number), sizeof(rmw_message_info_t));
+         offsetof(rmw_message_info_t, publication_sequence_number), sizeof(rmw_message_info_t),
+         offsetof(rmw_service_info_t, request_id), offsetof(rmw_request_id_t, sequence_number),
+         sizeof(((rmw_request_id_t *)0)->writer_guid));
   return 0;
 }
 C
@@ -37,5 +41,7 @@ echo "# distro=$DISTRO arch=$ARCH"
 "$TMP/off"
 NAME=$("$TMP/off" | sed -n 's/^pub.topic_name=//p')
 SEQ=$("$TMP/off" | sed -n 's/^message_info.publication_sequence_number=//p')
+REQID=$("$TMP/off" | sed -n 's/^service_info.request_id=//p')
+REQSEQ=$("$TMP/off" | sed -n 's/^request_id.sequence_number=//p')
 echo "# src/offsets.c row:"
-echo "    { \"$DISTRO\", \"$ARCH\", $NAME, $SEQ },"
+echo "    { \"$DISTRO\", \"$ARCH\", $NAME, $SEQ, $REQID, $REQSEQ },"

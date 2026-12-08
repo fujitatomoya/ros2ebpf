@@ -8,6 +8,8 @@ struct offset_entry {
     const char *arch;
     __u32 name_off;          /* topic_name / service_name in every rmw handle */
     __u32 msginfo_pubseq;    /* rmw_message_info_t.publication_sequence_number */
+    __u32 svcinfo_reqid;     /* rmw_service_info_t.request_id */
+    __u32 reqid_seq;         /* rmw_request_id_t.sequence_number */
 };
 
 /* The row for (distro, arch): "rolling" on x86_64 or aarch64, NULL for anything else. */

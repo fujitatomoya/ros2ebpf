@@ -33,6 +33,11 @@ void config_defaults(struct config *c)
                                 1.96, 2.04, 5 };
     c->n_buckets = sizeof(b) / sizeof(b[0]);
     memcpy(c->buckets, b, sizeof(b));
+    /* Goal request to result response of an action: from a query answered at once to a
+     * navigation of half an hour, about three bounds per decade. */
+    static const double a[] = { 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600, 1800 };
+    c->n_action_buckets = sizeof(a) / sizeof(a[0]);
+    memcpy(c->action_buckets, a, sizeof(a));
     c->n_exclude = 2;
     snprintf(c->exclude[0], ROS2EBPF_NAME_LEN, "/parameter_events");
     snprintf(c->exclude[1], ROS2EBPF_NAME_LEN, "/rosout");
@@ -112,6 +117,12 @@ static int apply(struct config *c, const char *path, const char *val, int in_seq
         else
             log_warn("config: histogram_buckets_seconds: at most %d buckets, ignoring %s", CFG_MAX_BUCKETS, val);
     }
+    else if (!strcmp(path, "action_duration_buckets_seconds")) {
+        if (c->n_action_buckets < CFG_MAX_BUCKETS)
+            c->action_buckets[c->n_action_buckets++] = atof(val);
+        else
+            log_warn("config: action_duration_buckets_seconds: at most %d buckets, ignoring %s", CFG_MAX_BUCKETS, val);
+    }
     else if (!strcmp(path, "exporter.mode")) set_str(c->exporter_mode, sizeof(c->exporter_mode), val);
     else if (!strcmp(path, "exporter.listen")) set_str(c->exporter_listen, sizeof(c->exporter_listen), val);
     else if (!strcmp(path, "exporter.rmw_label")) { if (parse_bool(val, &c->rmw_label)) goto bad; }
@@ -142,6 +153,7 @@ static void begin_list(struct config *c, const char *path)
     if (!strcmp(path, "topics.exclude")) c->n_exclude = 0;
     else if (!strcmp(path, "probes.seq_gap")) { c->n_seq_gap = 0; c->seq_gap_all = 0; }
     else if (!strcmp(path, "histogram_buckets_seconds")) c->n_buckets = 0;
+    else if (!strcmp(path, "action_duration_buckets_seconds")) c->n_action_buckets = 0;
     else if (!strcmp(path, "shims")) c->n_shims = 0;
 }
 
@@ -174,6 +186,20 @@ static int build_path(struct frame *stack, int depth, char *out, size_t n)
         }
     }
     return seq_index;
+}
+
+static int check_buckets(const char *key, const double *b, int n)
+{
+    if (n < 1) {
+        log_error("config: %s must have at least one bound", key);
+        return -1;
+    }
+    for (int i = 1; i < n; i++)
+        if (b[i] <= b[i - 1]) {
+            log_error("config: %s must be strictly ascending", key);
+            return -1;
+        }
+    return 0;
 }
 
 int config_load(struct config *c, const char *path)
@@ -266,15 +292,9 @@ int config_load(struct config *c, const char *path)
     if (rc)
         return rc;
 
-    if (c->n_buckets < 1) {
-        log_error("config: histogram_buckets_seconds must have at least one bound");
+    if (check_buckets("histogram_buckets_seconds", c->buckets, c->n_buckets) ||
+        check_buckets("action_duration_buckets_seconds", c->action_buckets, c->n_action_buckets))
         return -1;
-    }
-    for (int i = 1; i < c->n_buckets; i++)
-        if (c->buckets[i] <= c->buckets[i - 1]) {
-            log_error("config: histogram_buckets_seconds must be strictly ascending");
-            return -1;
-        }
     if (strcmp(c->exporter_mode, "inprocess") && strcmp(c->exporter_mode, "external")) {
         log_error("config: exporter.mode must be inprocess or external");
         return -1;

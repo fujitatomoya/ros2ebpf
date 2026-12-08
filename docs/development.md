@@ -46,7 +46,7 @@ ros2ebpf_exporter/src/render.c              snapshot -> Prometheus text (aggrega
 ros2ebpf_exporter/src/http.c                minimal GET /metrics server
 ros2ebpf_exporter/src/exporter_main.c       standalone ros2ebpf-exporter (external mode)
 
-ros2ebpf_daemon/bpf/rmw_probes.bpf.c        uprobes: publish, take, services, destroy; tp_btf sched_process_exit
+ros2ebpf_daemon/bpf/rmw_probes.bpf.c        uprobes: publish, take, services (and the actions made of them), destroy; tp_btf sched_process_exit
 ros2ebpf_daemon/bpf/udp_drops.bpf.c         tp_btf udp_fail_queue_rcv_skb
 ros2ebpf_daemon/bpf/vmlinux_min.h           hand-maintained CO-RE subset of kernel types (x86 + arm64)
 ros2ebpf_daemon/src/probes.c                skeletons, pin root, shim registry + discovery, attach/detach, filters
@@ -71,6 +71,7 @@ Rules:
   The daemon compares it with `config.abi` of previously pinned maps at start and recreates them when different (counters reset once); an external exporter must do the same check (`ros2ebpf_maps_open()` does: it refuses maps of another key / value size or ABI before any lookup).
 - Only fixed-width integers and char arrays; no libc types (the header is compiled with `clang -target bpf`).
 - New fields go at the end of a struct; new maps get a `ROS2EBPF_MAP_*` name and are optional for the reader when they belong to an optional probe family (like `udp_drops`).
+- Maps that only the programs use (`take_args`, `send_args`, and `goals` / `result_reqs` of the actions) are not pinned and not part of the contract: they live as long as the daemon.
 
 ## Adding a probe
 

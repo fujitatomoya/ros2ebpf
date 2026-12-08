@@ -19,6 +19,7 @@ int main(int argc, char **argv)
     struct config c;
     config_defaults(&c);
     CHECK(c.n_buckets == 31 && c.probe_publish && c.read_environ && c.discover_shims);
+    CHECK(c.n_action_buckets == 16 && c.action_buckets[0] == 0.01 && c.action_buckets[15] == 1800);
     CHECK(c.n_exclude == 2 && !strcmp(c.exclude[1], "/rosout"));
     CHECK(config_load(&c, path) == 0);
     CHECK(!strcmp(c.host, "main"));
@@ -34,6 +35,7 @@ int main(int argc, char **argv)
     CHECK(c.seq_gap_all == 0);
     CHECK(c.n_exclude == 2 && !strcmp(c.exclude[0], "/parameter_events") && !strcmp(c.exclude[1], "/rosout"));
     CHECK(c.n_buckets == 4 && c.buckets[0] == 0.001 && c.buckets[3] == 1.0);
+    CHECK(c.n_action_buckets == 3 && c.action_buckets[0] == 0.5 && c.action_buckets[2] == 60);
     CHECK(!strcmp(c.exporter_mode, "external") && !strcmp(c.exporter_listen, "127.0.0.1:9477") && c.rmw_label == 1);
     CHECK(!strcmp(c.control_socket, "/tmp/ctl.sock") && !strcmp(c.control_http, "0.0.0.0:9478"));
     CHECK(!strcmp(c.expectations_file, "/etc/ros2ebpf/exp.yaml"));
@@ -46,7 +48,7 @@ int main(int argc, char **argv)
     config_defaults(&c2);
     CHECK(config_load(&c2, path) == 0);
     CHECK(c2.seq_gap_all == 1 && c2.n_seq_gap == 0);
-    CHECK(c2.n_buckets == 31);  /* defaults kept */
+    CHECK(c2.n_buckets == 31 && c2.n_action_buckets == 16);  /* defaults kept */
     CHECK(c2.n_exclude == 0);   /* explicit empty list clears the default */
 
     /* invalid */
@@ -60,9 +62,9 @@ int main(int argc, char **argv)
 
     /* offsets: Rolling only, x86_64 and aarch64 */
     const struct offset_entry *e = offsets_lookup("rolling", "x86_64");
-    CHECK(e && e->name_off == 16 && e->msginfo_pubseq == 16);
+    CHECK(e && e->name_off == 16 && e->msginfo_pubseq == 16 && e->svcinfo_reqid == 16 && e->reqid_seq == 16);
     e = offsets_lookup("rolling", "aarch64");
-    CHECK(e && e->name_off == 16 && e->msginfo_pubseq == 16);
+    CHECK(e && e->name_off == 16 && e->msginfo_pubseq == 16 && e->svcinfo_reqid == 16 && e->reqid_seq == 16);
     CHECK(offsets_lookup("humble", "x86_64") == NULL);
     CHECK(offsets_lookup("rolling", "riscv64") == NULL);
     CHECK(offsets_lookup("", "x86_64") == NULL);

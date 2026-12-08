@@ -49,6 +49,7 @@ def test_coerce():
     assert coerce('topics.exclude', '/a') == ['/a']
     assert coerce('probes.seq_gap', 'all') == 'all'
     assert coerce('histogram_buckets_seconds', '[0.001, 0.01]') == [0.001, 0.01]
+    assert coerce('action_duration_buckets_seconds', '[1, 10, 60]') == [1, 10, 60]
     assert coerce('log_level', 'debug') == 'debug'
     with pytest.raises(ValueError):
         coerce('probes.publish', 'maybe')

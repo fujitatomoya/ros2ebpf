@@ -27,6 +27,7 @@ Set `robot:` only if you do not run a collector that adds the `robot` label ([de
 | `probes.seq_gap` | `[]` | topics with sequence-gap tracking on take, or `all` |
 | `topics.exclude` | `[/parameter_events, /rosout]` | never counted (an explicit `[]` clears the default) |
 | `histogram_buckets_seconds` | 0.95, 0.98, 1.02, 1.05, 1.1, 1.25 × 10 ms, 100 ms and 1 s; ±2 % around 20, 33.3, 50, 200, 500 ms and 2 s; 5 s (31 bounds) | inter-publish interval histogram, ≤ 31 bounds; for a topic with another rate, replace some with bounds around its period. Changing the bounds (reload or restart) restarts the histograms of every endpoint from zero: the old counts belong to the old bounds. The other counters go on. |
+| `action_duration_buckets_seconds` | 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600, 1800 (16 bounds) | bounds of `ros2_rmw_action_goal_duration_seconds` (goal request to result response of an action), ≤ 31 bounds; put them around the durations of your actions. Changing them restarts the goal duration histograms from zero, the publish histograms and the other counters go on. |
 | `exporter.mode` | `inprocess` | `external` disables the built-in `/metrics`; run `ros2ebpf-exporter` (*restart*) |
 | `exporter.listen` | `0.0.0.0:9477` | (*restart*) |
 | `exporter.rmw_label` | `false` | add `rmw="…"` to endpoint series |

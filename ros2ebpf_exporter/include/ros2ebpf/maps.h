@@ -20,7 +20,7 @@
 #endif
 
 /* Bump whenever a struct or map in this file changes layout. */
-#define ROS2EBPF_MAP_ABI 2
+#define ROS2EBPF_MAP_ABI 3
 
 #define ROS2EBPF_NAME_LEN      128   /* topic / service name, truncated */
 #define ROS2EBPF_RMW_ID_LEN     32   /* implementation_identifier, truncated */
@@ -42,6 +42,46 @@ enum ros2ebpf_kind {
     ROS2EBPF_KIND_SERVICE      = 4,
 };
 
+/*
+ * ROS 2 actions. rmw has no action: an action `/fibonacci` is three services and two topics
+ * under `/fibonacci/_action/`, and each of its endpoints is an rmw client, service, publisher
+ * or subscription like any other. The probe recognises them by the end of the name at first
+ * sight and stores the role next to the kind; the exporter adds the action series from it
+ * (the action name is the endpoint name without the suffix of its role).
+ */
+enum ros2ebpf_action_role {
+    ROS2EBPF_ROLE_NONE        = 0,   /* not an action endpoint */
+    ROS2EBPF_ROLE_SEND_GOAL   = 1,   /* client / service <action>/_action/send_goal */
+    ROS2EBPF_ROLE_CANCEL_GOAL = 2,   /* client / service <action>/_action/cancel_goal */
+    ROS2EBPF_ROLE_GET_RESULT  = 3,   /* client / service <action>/_action/get_result */
+    ROS2EBPF_ROLE_FEEDBACK    = 4,   /* publisher / subscription <action>/_action/feedback */
+    ROS2EBPF_ROLE_STATUS      = 5,   /* publisher / subscription <action>/_action/status */
+    ROS2EBPF_ROLE_COUNT
+};
+
+#define ROS2EBPF_SUFFIX_SEND_GOAL   "/_action/send_goal"
+#define ROS2EBPF_SUFFIX_CANCEL_GOAL "/_action/cancel_goal"
+#define ROS2EBPF_SUFFIX_GET_RESULT  "/_action/get_result"
+#define ROS2EBPF_SUFFIX_FEEDBACK    "/_action/feedback"
+#define ROS2EBPF_SUFFIX_STATUS      "/_action/status"
+#define ROS2EBPF_SUFFIX_MAX         24   /* buffer for the longest suffix */
+
+/* Indices into ros2ebpf_endpoint_stats.action[], by role of the endpoint. */
+enum ros2ebpf_action_counter {
+    /* send_goal: `accepted` of the SendGoal response */
+    ROS2EBPF_AC_GOAL_ACCEPTED    = 0,
+    ROS2EBPF_AC_GOAL_REJECTED    = 1,
+    /* get_result: `status` of the GetResult response (action_msgs/msg/GoalStatus) */
+    ROS2EBPF_AC_RESULT_SUCCEEDED = 0,   /* STATUS_SUCCEEDED = 4 */
+    ROS2EBPF_AC_RESULT_CANCELED  = 1,   /* STATUS_CANCELED  = 5 */
+    ROS2EBPF_AC_RESULT_ABORTED   = 2,   /* STATUS_ABORTED   = 6 */
+    ROS2EBPF_AC_RESULT_UNKNOWN   = 3,   /* anything else: the server no longer knows the goal */
+    ROS2EBPF_AC_COUNT            = 4,
+};
+
+#define ROS2EBPF_GOAL_ID_LEN 16      /* unique_identifier_msgs/msg/UUID */
+#define ROS2EBPF_GUID_LEN    16      /* leading bytes of rmw_request_id_t.writer_guid used as a key */
+
 /* Flags, stored in ros2ebpf_endpoint_info.flags and in the name filter map */
 #define ROS2EBPF_F_EXCLUDE    (1u << 0)  /* do not count; keep a tombstone so the hot path is one lookup */
 #define ROS2EBPF_F_SEQ_GAP    (1u << 1)  /* track publication_sequence_number gaps on take */
@@ -58,22 +98,26 @@ struct ros2ebpf_endpoint_key {
 /* Per-endpoint hot counters. One entry per (pid, handle). Updated with atomic adds. */
 struct ros2ebpf_endpoint_stats {
     __u32 flags;                              /* copy of endpoint_info.flags so the hot path needs one lookup */
-    __u32 kind;                               /* copy of endpoint_info.kind */
+    __u16 kind;                               /* copy of endpoint_info.kind */
+    __u16 role;                               /* copy of endpoint_info.role */
     __u64 count;                              /* publishes / takes; client: requests sent; service: requests taken */
     __u64 count2;                             /* client: responses taken; service: responses sent; else 0 */
     __u64 last_ns;                            /* bpf_ktime_get_ns() of the previous hit (publishers) */
     __u64 last_seq;                           /* last publication_sequence_number seen (subscriptions) */
     __u64 seq_gaps;                           /* number of gap events (not messages lost) */
     __u64 seq_lost;                           /* sum of (seq - last_seq - 1) over gap events */
-    __u64 period_sum_ns;                      /* sum of inter-hit intervals (histogram _sum) */
-    __u64 hist[ROS2EBPF_HIST_BUCKETS];        /* inter-hit interval histogram, cumulative in exporter */
+    __u64 period_sum_ns;                      /* histogram _sum: inter-hit intervals (publishers), goal durations (get_result) */
+    __u64 hist[ROS2EBPF_HIST_BUCKETS];        /* publishers: inter-hit interval, bounds_ns; get_result clients and services:
+                                                 goal request to result response, action_bounds_ns. Cumulative in exporter */
+    __u64 action[ROS2EBPF_AC_COUNT];          /* enum ros2ebpf_action_counter, send_goal and get_result endpoints */
 };
 
 /* Per-endpoint cold facts, written once at first sight. */
 struct ros2ebpf_endpoint_info {
     __u8  kind;                               /* enum ros2ebpf_kind */
     __u8  flags;                              /* ROS2EBPF_F_* */
-    __u16 pad;
+    __u8  role;                               /* enum ros2ebpf_action_role */
+    __u8  pad;
     __u32 pad2;
     __u64 first_seen_ns;
     char  name[ROS2EBPF_NAME_LEN];            /* topic_name / service_name as rmw sees it */
@@ -103,6 +147,11 @@ struct ros2ebpf_config {
     __u32 name_off_service;                   /* offsetof(rmw_service_t, service_name) */
     __u32 msginfo_off_pubseq;                 /* offsetof(rmw_message_info_t, publication_sequence_number) */
     __u32 default_flags;                      /* flags for names absent from `name_filter` (ROS2EBPF_F_SEQ_GAP or 0) */
+    __u32 svcinfo_off_reqid;                  /* offsetof(rmw_service_info_t, request_id) */
+    __u32 reqid_off_seq;                      /* offsetof(rmw_request_id_t, sequence_number) */
+    __u32 action_nbuckets;                    /* number of finite goal duration bounds, <= ROS2EBPF_HIST_BUCKETS - 1 */
+    __u32 pad;
+    __u64 action_bounds_ns[ROS2EBPF_HIST_BUCKETS];   /* ascending upper bounds in ns; bucket action_nbuckets is +Inf */
 };
 
 /* Events pushed to the `events` ring buffer. */

@@ -24,26 +24,26 @@ case "$ARCH" in
 esac
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OFFSETS_C=$ROOT/ros2ebpf_daemon/src/offsets.c
-ROWS=$(sed -n "s/.*{ *\"\([a-z]*\)\", *\"${ARCH}\", *\([0-9]*\), *\([0-9]*\) *}.*/\1 \2 \3/p" "$OFFSETS_C")
+ROWS=$(sed -n "s/.*{ *\"\([a-z]*\)\", *\"${ARCH}\", *\([0-9, ]*[0-9]\) *}.*/\1 \2/p" "$OFFSETS_C" | tr -d ',')
 if [ -z "$ROWS" ]; then
   echo "no ${ARCH} row in src/offsets.c" >&2
   exit 1
 fi
 FAIL=0
 echo "$ROWS" | {
-  while read -r DISTRO NAME SEQ; do
+  while read -r DISTRO VALUES; do
     echo "== ${DISTRO}/${ARCH}: ros:${DISTRO}-ros-base (${PLATFORM})"
     OUT=$(docker run --rm --quiet --platform "$PLATFORM" -v "$ROOT/ros2ebpf_daemon/offsets:/offsets:ro" \
       "ros:${DISTRO}-ros-base" sh -c '
         command -v cc >/dev/null || { apt-get update -qq && apt-get install -y -qq gcc libc6-dev >/dev/null; } &&
         sh /offsets/gen.sh /opt/ros/'"$DISTRO") || { echo "gen.sh failed for ${DISTRO}/${ARCH}"; FAIL=1; continue; }
     echo "$OUT"
-    ACTUAL=$(echo "$OUT" | sed -n 's/.*{ *"\([^"]*\)", *"\([^"]*\)", *\([0-9]*\), *\([0-9]*\) *}.*/\1 \2 \3 \4/p')
-    if [ "$ACTUAL" != "$DISTRO $ARCH $NAME $SEQ" ]; then
-      echo "offset table row (${DISTRO}, ${ARCH}) = [${NAME} ${SEQ}] does not match the ${DISTRO} binaries = [${ACTUAL}]: update src/offsets.c"
+    ACTUAL=$(echo "$OUT" | sed -n 's/.*{ *"[^"]*", *"[^"]*", *\([0-9, ]*[0-9]\) *}.*/\1/p' | tr -d ',')
+    if [ "$ACTUAL" != "$VALUES" ]; then
+      echo "offset table row (${DISTRO}, ${ARCH}) = [${VALUES}] does not match the ${DISTRO} binaries = [${ACTUAL}]: update src/offsets.c"
       FAIL=1
     else
-      echo "offsets for (${DISTRO}, ${ARCH}) match the ${DISTRO} binaries: ${NAME} ${SEQ}"
+      echo "offsets for (${DISTRO}, ${ARCH}) match the ${DISTRO} binaries: ${VALUES}"
     fi
   done
   exit $FAIL

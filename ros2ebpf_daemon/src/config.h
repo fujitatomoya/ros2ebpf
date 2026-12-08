@@ -31,6 +31,8 @@ struct config {
     int n_exclude;
     double buckets[CFG_MAX_BUCKETS];
     int n_buckets;
+    double action_buckets[CFG_MAX_BUCKETS];   /* action_duration_buckets_seconds */
+    int n_action_buckets;
     char exporter_mode[16];   /* inprocess | external */
     char exporter_listen[64];
     int rmw_label;
