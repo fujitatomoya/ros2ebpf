@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1240 540" font-family="'Helvetica Neue', Arial, 'Liberation Sans', sans-serif">
+  <title>ros2ebpf fleet pipeline: hosts, robot collector, central Prometheus / Alertmanager / Grafana</title>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#444"/>
+    </marker>
+  </defs>
+  <rect width="1240" height="540" fill="#ffffff"/>
+
+  <!-- robot amr-07 -->
+  <rect x="8" y="8" width="690" height="418" rx="10" fill="#eef5ff" stroke="#4a7fd0" stroke-width="2"/>
+  <text x="26" y="36" font-size="19" font-weight="bold" fill="#234a8a">robot amr-07 (several Linux hosts, one or more ROS domains)</text>
+  <g fill="#1b1b1b">
+    <rect x="26" y="52" width="372" height="108" rx="8" fill="#ffffff" stroke="#4a7fd0" stroke-width="1.5"/>
+    <text x="42" y="82" font-size="17" font-weight="bold">host main</text>
+    <text x="42" y="110" font-size="15">x86_64, rmw_fastrtps_cpp</text>
+    <text x="42" y="136" font-size="15">ROS 2 nodes → uprobes → ros2ebpfd :9477</text>
+    <rect x="26" y="178" width="372" height="108" rx="8" fill="#ffffff" stroke="#4a7fd0" stroke-width="1.5"/>
+    <text x="42" y="208" font-size="17" font-weight="bold">host perception</text>
+    <text x="42" y="236" font-size="15">aarch64, rmw_cyclonedds_cpp</text>
+    <text x="42" y="262" font-size="15">ROS 2 nodes → uprobes → ros2ebpfd :9477</text>
+    <rect x="26" y="304" width="372" height="108" rx="8" fill="#ffffff" stroke="#4a7fd0" stroke-width="1.5"/>
+    <text x="42" y="334" font-size="17" font-weight="bold">host arm</text>
+    <text x="42" y="362" font-size="15">nodes in containers, found through /proc</text>
+    <text x="42" y="388" font-size="15">ROS 2 nodes → uprobes → ros2ebpfd :9477</text>
+  </g>
+  <g text-anchor="middle" fill="#1b1b1b">
+    <rect x="462" y="142" width="220" height="180" rx="8" fill="#cfe1ff" stroke="#234a8a" stroke-width="2"/>
+    <text x="572" y="176" font-size="17" font-weight="bold">Grafana Alloy</text>
+    <text x="572" y="200" font-size="15">(or a Prometheus agent)</text>
+    <text x="572" y="238" font-size="15">scrapes every host</text>
+    <text x="572" y="264" font-size="15">adds robot="amr-07"</text>
+    <text x="572" y="290" font-size="15">WAL buffers link loss</text>
+  </g>
+  <g stroke="#444" stroke-width="2" fill="none" marker-end="url(#arrow)">
+    <path d="M 398 106 L 430 106 L 430 196 L 460 196"/>
+    <line x1="398" y1="232" x2="460" y2="232"/>
+    <path d="M 398 358 L 430 358 L 430 268 L 460 268"/>
+  </g>
+
+  <!-- other robots -->
+  <rect x="8" y="444" width="690" height="88" rx="10" fill="#eef5ff" stroke="#4a7fd0" stroke-width="2"/>
+  <text x="26" y="478" font-size="19" font-weight="bold" fill="#234a8a">robot amr-08, amr-09 …</text>
+  <text x="26" y="508" font-size="15" fill="#1b1b1b">the same layout per robot; expected rates live in the robot's expectations.yaml</text>
+
+  <!-- central -->
+  <rect x="806" y="8" width="426" height="524" rx="10" fill="#edf8ee" stroke="#3f9b4b" stroke-width="2"/>
+  <text x="824" y="36" font-size="19" font-weight="bold" fill="#1f6b2a">central</text>
+  <g text-anchor="middle" fill="#1b1b1b">
+    <rect x="824" y="52" width="390" height="76" rx="8" fill="#ffffff" stroke="#3f9b4b" stroke-width="1.5"/>
+    <text x="1019" y="84" font-size="17" font-weight="bold">Alertmanager</text>
+    <text x="1019" y="110" font-size="15">routes the alerts to the operators</text>
+    <rect x="824" y="160" width="390" height="176" rx="8" fill="#ffffff" stroke="#3f9b4b" stroke-width="1.5"/>
+    <text x="1019" y="194" font-size="17" font-weight="bold">Prometheus</text>
+    <text x="1019" y="224" font-size="15">remote-write receiver</text>
+    <text x="1019" y="250" font-size="15">rate(), joins across the hosts of a robot</text>
+    <text x="1019" y="276" font-size="15">rules/ros2.yaml: one generic rule per symptom</text>
+    <text x="1019" y="302" font-size="15">expected rates are data: ros2_topic_expected_hz</text>
+    <rect x="824" y="368" width="390" height="150" rx="8" fill="#ffffff" stroke="#3f9b4b" stroke-width="1.5"/>
+    <text x="1019" y="402" font-size="17" font-weight="bold">Grafana</text>
+    <text x="1019" y="432" font-size="15">ROS 2 fleet → ROS 2 robot → ROS 2 host</text>
+    <text x="1019" y="458" font-size="15">ros2ebpf daemon health</text>
+    <text x="1019" y="484" font-size="15">ROS 2 demo (single host)</text>
+  </g>
+  <g stroke="#444" stroke-width="2" fill="none" marker-end="url(#arrow)">
+    <line x1="1019" y1="160" x2="1019" y2="130"/>
+    <line x1="1019" y1="336" x2="1019" y2="366"/>
+    <line x1="682" y1="232" x2="822" y2="232"/>
+    <path d="M 698 488 L 752 488 L 752 280 L 822 280"/>
+  </g>
+  <text x="752" y="204" font-size="15" text-anchor="middle" fill="#333">remote_write</text>
+  <text x="752" y="223" font-size="14" text-anchor="middle" fill="#333">TLS + token</text>
+</svg>
