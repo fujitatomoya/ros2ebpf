@@ -16,13 +16,14 @@
 # uprobes to the mainline-built librmw_implementation.so, `ros2 ebpf
 # start` / `stop` on the mainline ros2cli drive its lifecycle, and the
 # end-to-end test runs the mainline demo nodes under the daemon and
-# asserts on the metrics.
+# asserts on the metrics. The last step runs nodes in other pid namespaces
+# than the daemon's.
 #
 # To avoid updating and modifying the files under `.github/workflows`,
 # this script should be adjusted accordingly, and `.github/workflows`
 # just calls this script in the workflow pipeline. The same script runs
 # locally (privileged for the BPF programs, host pid namespace so the daemon
-# can resolve the pids the BPF programs report, as in any containerised deployment):
+# sees the processes on the host and in its containers, as in any containerised deployment):
 #
 #   docker run --rm --privileged --pid host -v "$PWD":/src:ro -w /src \
 #     tomoyafujita/ros2dev:rolling ./scripts/github_workflows.sh
@@ -297,6 +298,101 @@ function end_to_end () {
     if [ "$fail" = 0 ]; then echo "e2e: all checks passed"; else echo "e2e: FAILED"; exit 1; fi
 }
 
+function pid_namespaces () {
+    # ROS processes in another pid namespace than the daemon's. `unshare` makes the namespaces, so
+    # this needs no container runtime; the relation is the one of a container to its host.
+    #   A. daemon in this container's namespace, node in a child of it (--pid host and a container)
+    #   B. daemon in a nested namespace (a WSL2 distro, a kind node): a node next to it and a node
+    #      in a child of it are counted, a node outside is not
+    # One domain per node tells the series apart.
+    trap exit_trap ERR
+    echo "[${FUNCNAME[0]}]: ROS processes in other pid namespaces than the daemon's."
+    cd ${COLCON_WORKSPACE}
+    local bin=${COLCON_WORKSPACE}/install/lib/demo_nodes_cpp
+    local ctl=${COLCON_WORKSPACE}/install/bin/ros2ebpf-ctl
+    local sock=/tmp/r2e.sock fail=0
+    # unshare ignores SIGTERM: kill it with SIGKILL, --kill-child takes the namespace down with it
+    local newns="unshare --pid --fork --kill-child --mount-proc"
+    m() { $ctl -s $sock metrics; }
+    present() {  # present <description> <grep pattern>: within 20 s
+        local i
+        for i in $(seq 20); do
+            if m | grep -qE "$2"; then echo "PASS $1"; return; fi
+            sleep 1
+        done
+        echo "FAIL $1 (pattern: $2)"; fail=1
+    }
+    absent() {  # absent <description> <grep pattern>: gone within 20 s (or never there)
+        local i
+        for i in $(seq 20); do
+            if ! m | grep -qE "$2"; then echo "PASS $1"; return; fi
+            sleep 1
+        done
+        echo "FAIL $1 (pattern: $2)"; fail=1
+    }
+    published() { echo "^ros2_rmw_publish_total\{.*domain_id=\"$1\",comm=\"talker\",topic=\"/chatter\"\} [1-9]"; }
+    taken() { echo "^ros2_rmw_take_total\{.*domain_id=\"$1\",comm=\"listener\",topic=\"/chatter\"\} [1-9]"; }
+
+    # A. daemon here, nodes in a child namespace (domain 6)
+    start_daemon
+    ROS_DOMAIN_ID=6 $newns bash -c "$bin/listener & $bin/talker & wait" > /dev/null 2>&1 &
+    local child=$!
+    present "child namespace: talker counted"   "$(published 6)"
+    present "child namespace: listener counted" "$(taken 6)"
+    # the pid must be the daemon's number for the process, not the one inside the child namespace
+    local pid outer inner
+    pid=$(m | sed -n 's/^ros2_process_info{.*comm="talker",pid="\([0-9]*\)",domain_id="6".*/\1/p' | head -1)
+    read -r outer inner <<< "$(awk '/^NSpid:/ {print $(NF-1), $NF}' /proc/${pid:-none}/status 2>/dev/null)" || true
+    if [ -n "$pid" ] && [ "$(cat /proc/$pid/comm)" = talker ] && [ "$outer" = "$pid" ] && [ "$inner" != "$pid" ]; then
+        echo "PASS child namespace: pid is the daemon's ($pid, $inner inside)"
+    else
+        echo "FAIL child namespace: pid '$pid' (NSpid: '$outer' '$inner')"; fail=1
+    fi
+    kill -KILL $child; wait $child 2>/dev/null || true
+    # the exit must be seen by the BPF program: the periodic /proc scan would hide a missed event
+    sleep 2
+    if m | grep -q 'domain_id="6"'; then echo "FAIL child namespace: exit not swept"; fail=1; else echo "PASS child namespace: exit swept"; fi
+    stop_daemon
+
+    # B. daemon in a nested namespace, with its own pins: node next to it (domain 7), node in a
+    # child (domain 9), node outside (domain 8)
+    sock=/tmp/r2e-ns.sock
+    sed -e "s|/tmp/r2e.sock|$sock|" -e 's|ros2ebpf-ci|ros2ebpf-ci-ns|' /tmp/ci.yaml > /tmp/ci-ns.yaml
+    $newns bash -c "
+        $(pwd)/install/bin/ros2ebpfd -c /tmp/ci-ns.yaml > /tmp/ros2ebpfd-ns.log 2>&1 &
+        until $ctl -s $sock status -q 2> /dev/null; do sleep 0.5; done
+        ROS_DOMAIN_ID=7 $bin/talker &
+        ROS_DOMAIN_ID=9 $newns $bin/talker &
+        wait" > /dev/null 2>&1 &
+    local nested=$!
+    ROS_DOMAIN_ID=8 $bin/talker > /dev/null 2>&1 &
+    local outside=$!
+    present "nested daemon: talker of its own namespace counted" "$(published 7)"
+    present "nested daemon: talker of a child namespace counted" "$(published 9)"
+    sleep 3
+    # an uncounted process leaves no endpoint at all, not even an unresolved one. Two talkers, each
+    # with /chatter, /rosout and /parameter_events: check by process and by resolve failures.
+    absent "nested daemon: talker outside not counted" 'domain_id="8"'
+    local procs failures
+    procs=$(m | grep -c '^ros2_process_info{' || true)
+    failures=$(m | sed -n 's/^ros2ebpf_identity_resolve_failures_total{[^}]*} //p')
+    if [ "$procs" = 2 ] && [ "$failures" = 0 ]; then
+        echo "PASS nested daemon: 2 processes, no unresolved pid"
+    else
+        echo "FAIL nested daemon: $procs processes (expected 2), resolve failures '$failures' (expected 0)"; fail=1
+    fi
+    if kill -0 $outside 2>/dev/null; then echo "PASS nested daemon: outside talker was running"; else echo "FAIL outside talker not running"; fail=1; fi
+    kill -KILL $outside $nested; wait $outside $nested 2>/dev/null || true
+    rm -rf /sys/fs/bpf/ros2ebpf-ci-ns
+
+    if [ "$fail" = 0 ]; then
+        echo "pid namespaces: all checks passed"
+    else
+        tail -40 /tmp/ros2ebpfd-ns.log
+        echo "pid namespaces: FAILED"; exit 1
+    fi
+}
+
 ########
 # Main #
 ########
@@ -321,5 +417,6 @@ test_colcon_package
 check_rmw_offsets
 verify_daemon
 end_to_end
+pid_namespaces
 
 exit 0

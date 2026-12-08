@@ -128,8 +128,33 @@ struct sock {
 struct task_struct {
     int pid;
     int tgid;
+    struct task_struct *group_leader;
+    struct pid *thread_pid;
+};
+
+/* The pid chain of a task: one number per pid namespace, root first. */
+struct ns_common {
+    unsigned int inum;
+};
+struct pid_namespace {
+    struct ns_common ns;
+};
+struct upid {
+    int nr;
+    struct pid_namespace *ns;
+};
+struct pid {
+    unsigned int level;
+    struct upid numbers[];      /* numbers[1] on older kernels */
 };
 
 #pragma clang attribute pop
+
+/* UAPI (include/uapi/linux/bpf.h), filled by bpf_get_ns_current_pid_tgid(): a stack value,
+ * no CO-RE relocation. */
+struct bpf_pidns_info {
+    __u32 pid;
+    __u32 tgid;
+};
 
 #endif /* ROS2EBPF_VMLINUX_MIN_H */
