@@ -35,10 +35,13 @@ set(BPF_DIR ${CMAKE_CURRENT_SOURCE_DIR}/bpf)
 set(GEN_DIR ${CMAKE_CURRENT_BINARY_DIR}/gen)
 file(MAKE_DIRECTORY ${GEN_DIR})
 
+# -mcpu=v2: the instruction set every supported kernel (>= 5.8) accepts. Without it a recent clang
+# (seen with 21) picks a newer one, and Linux 5.8 refuses the objects with "BPF_STX uses reserved
+# fields" (#28).
 foreach(prog rmw_probes udp_drops)
   add_custom_command(
     OUTPUT ${GEN_DIR}/${prog}.bpf.o
-    COMMAND ${BPF_CLANG} -g -O2 -target bpf -D__TARGET_ARCH_${BPF_TARGET_ARCH}
+    COMMAND ${BPF_CLANG} -g -O2 -target bpf -mcpu=v2 -D__TARGET_ARCH_${BPF_TARGET_ARCH}
             -I${BPF_DIR} -I${EXPORTER_INCLUDE} ${LIBBPF_CFLAGS}
             -Wall -Wno-unused-function
             -c ${BPF_DIR}/${prog}.bpf.c -o ${GEN_DIR}/${prog}.bpf.o
