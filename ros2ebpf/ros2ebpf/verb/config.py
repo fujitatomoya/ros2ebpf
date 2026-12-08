@@ -37,6 +37,7 @@ KNOWN_KEYS = {
     'probes.seq_gap': (list, 'topics with sequence gap tracking, or "all"'),
     'topics.exclude': (list, 'topics never counted'),
     'histogram_buckets_seconds': (list, 'ascending upper bounds, max 31'),
+    'action_duration_buckets_seconds': (list, 'ascending upper bounds of the action goal duration, max 31'),
     'exporter.mode': (str, 'inprocess | external (restart)'),
     'exporter.listen': (str, 'host:port (restart)'),
     'exporter.rmw_label': (bool, 'add rmw label'),

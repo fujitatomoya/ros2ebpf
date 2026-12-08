@@ -7,6 +7,7 @@ Design note, rev. 4 — 2026-11-04.
 - rev. 3 (2026-11-04): restructured around the project's components — `ros2 ebpf` CLI, `ros2ebpfd` daemon, statistics exporter (placement decided in §5), Prometheus / Alertmanager — with repository layout, interfaces between components, and the deployment procedures (hosts and Kubernetes).
 - rev. 4 (2026-11-04): implementation notes (§13) recording where the first implementation deviates from or refines rev. 3, after the end-to-end run against ROS 2 nodes in a container.
 - rev. 5 (2026-11-14): ROS 2 Rolling only (#15): one offset table row per architecture, checked against mainline in CI; a shim of another distro is refused; everything builds and runs in containers on Ubuntu 26.04.
+- rev. 6 (2026-12-08): ROS 2 actions (#17, §4.5): the services and topics of an action are recognised by name and exported by action, with goals accepted and rejected, results by status and the time from goal to result.
 
 ## 1. Motivation
 
@@ -42,6 +43,7 @@ Design note, rev. 4 — 2026-11-04.
 | R10 | Hosts of one robot may differ in RMW vendor and CPU architecture | per-architecture offset table; identity exported, not assumed |
 | R11 | Operable through `ros2cli` like any other ROS 2 tool | `ros2 ebpf <verb>` |
 | R12 | Reference deployment that a user can bring up end to end | Kubernetes manifests for the robot (DaemonSet) and the central side, Alloy config for a plain host |
+| R13 | Action statistics per action, on the client and on the server | goal / cancel / result request and response frequency, goals accepted and rejected, results by status, goal duration histogram, feedback counters (§4.5) |
 
 ## 3. Components and architecture
 
@@ -226,6 +228,60 @@ sequenceDiagram
 
 Key properties: the name read happens once per publisher, the `/proc` read once per PID; counters are updated with atomic adds; `rmw_destroy_*` deletes keys in the probe and `sched_process_exit` triggers a user-space sweep; topic filters are applied in the BPF program (hashed exclude list, evaluated at first sight and stored as a flag) so excluded topics cost one hash lookup and nothing more.
 
+### 4.5 Actions
+
+rmw has no action.
+`rcl_action` builds an action `/fibonacci` out of three services and two topics under `/fibonacci/_action/`, so every action already passes through the probes of §4.2, as five endpoints with long names.
+The probe gives them a role at first sight, from the end of the name, and the exporter adds the `ros2_rmw_action_*` series with the action name as a label (§7); the endpoints stay in the topic and service series as well, since that is what they are for rmw.
+
+| Endpoint | rmw entity (client side / server side) | What the probe adds to the count |
+|---|---|---|
+| `<action>/_action/send_goal` | client / service | start of the goal; `accepted` of the response |
+| `<action>/_action/cancel_goal` | client / service | — |
+| `<action>/_action/get_result` | client / service | `status` of the response; time since the goal request |
+| `<action>/_action/feedback` | subscription / publisher | — |
+| `<action>/_action/status` | subscription / publisher | — |
+
+The message contents come from the layout rosidl gives every action: `goal_id` (a 16-byte UUID) is the first member of the send_goal and of the get_result request, `accepted` the first member of the send_goal response, `status` the first member of the get_result response.
+They are at offset 0 of the struct rmw is handed, the C one (rclpy) as the C++ one (rclcpp), so no per-type offset is needed.
+
+Goal duration, the time from the goal request to the result response of the same goal:
+
+```mermaid
+sequenceDiagram
+    participant C as Action client process
+    participant BC as BPF (client host)
+    participant S as Action server process
+    participant BS as BPF (server host)
+
+    C->>BC: rmw_send_request(send_goal, goal_id G)
+    Note over BC: goals[(pid, client, G)] = t0
+    C->>S: send_goal request
+    S->>BS: rmw_take_request(send_goal, goal_id G) returns
+    Note over BS: goals[(pid, server, G)] = t0'
+    S->>BS: rmw_send_response(send_goal, accepted)
+    S->>C: send_goal response
+    C->>BC: rmw_take_response(send_goal) returns: accepted++
+    C->>BC: rmw_send_request(get_result, goal_id G) returns sequence n
+    Note over BC: result_reqs[(pid, client handle, n)] = t0
+    C->>S: get_result request
+    S->>BS: rmw_take_request(get_result, G, request id r) returns
+    Note over BS: result_reqs[(pid, service handle, r)] = t0'
+    Note over S: goal executes, feedback and status published
+    S->>BS: rmw_send_response(get_result, request id r, status)
+    Note over BS: status++, duration sample now - t0'
+    S->>C: get_result response
+    C->>BC: rmw_take_response(get_result, sequence n) returns
+    Note over BC: status++, duration sample now - t0
+```
+
+The two maps (`goals`, `result_reqs`) are LRU hashes private to the programs: a goal that is rejected or whose result nobody requests costs an entry until it is the oldest, and nothing has to be cleaned up when a process exits.
+The response is matched to its request by the rmw request id (`rmw_request_id_t`: sequence number, and writer guid on the server, where several clients have their own sequences), which is why `rmw_send_request` has a return probe: the sequence number is an output of the call.
+Each host times the goal with its own clock, between two calls of one process: nothing is correlated across hosts, and the difference between the client and the server histogram of one action is what the transport and the executors add.
+
+Costs: the role is decided once per endpoint on the cold path; on the hot path an endpoint that is not part of an action pays one branch, plus the return probe on `rmw_send_request` (a map lookup that misses).
+Limits: the goal must start while the probes are attached, and the process that sends the goal must be the one that requests the result (§11).
+
 ## 5. Statistics exporter: placement decision
 
 The question is whether "turn maps into Prometheus text" is part of the daemon or a separate component.
@@ -263,7 +319,7 @@ It talks to the daemon over the control socket and never to DDS, so it works eve
 | Verb | Effect |
 |---|---|
 | `ros2 ebpf status [-v] [-q] [--host H \| --robot R]` | attached probes, map occupancy, exporter mode and health, resolved identity (host, machine_id, robot, domains seen), offset table in use |
-| `ros2 ebpf enable <publish\|take\|services\|udp_drops>` / `disable` | attach/detach a probe family at runtime; counters are kept |
+| `ros2 ebpf enable <publish\|take\|services\|udp_drops>` / `disable` | attach/detach a probe family at runtime; counters are kept (the endpoints of an action follow the families of their services and topics) |
 | `ros2 ebpf reload` | SIGHUP-equivalent: reread filters, expectations; no detach |
 | `ros2 ebpf top [--topic T] [--domain D] [--kind K] [--once]` | live per-endpoint rates computed client-side from two map reads; for bench use only (the server does this in production) |
 | `ros2 ebpf config show\|get\|set <key> <value>\|keys` | edit `/etc/ros2ebpf/config.yaml` with validation, then `reload` |
@@ -294,6 +350,11 @@ A client that is created, used once and destroyed (a one-shot `add_two_ints_clie
 | `ros2_rmw_take_total` | counter | `rmw_take_with_info` with `taken == true` |
 | `ros2_rmw_take_seq_gap_total`, `ros2_rmw_take_seq_lost_total` | counter | gaps in `rmw_message_info_t::publication_sequence_number` (where the RMW fills it) |
 | `ros2_rmw_service_request_total{side}` / `_response_total{side}` | counter | `side=client`: `rmw_send_request` / `rmw_take_response`; `side=server`: `rmw_take_request` / `rmw_send_response` |
+| `ros2_rmw_action_request_total{action,call,side}` / `_response_total{action,call,side}` | counter | the same calls on the three services of an action (`call`: `send_goal`, `cancel_goal`, `get_result`) |
+| `ros2_rmw_action_goal_total{action,side,accepted}` | counter | `accepted` of the send_goal response |
+| `ros2_rmw_action_result_total{action,side,status}` | counter | `status` of the get_result response |
+| `ros2_rmw_action_goal_duration_seconds{action,side}` | histogram | goal request to result response (§4.5) |
+| `ros2_rmw_action_feedback_total{action,side}`, `ros2_rmw_action_status_total{action,side}` | counter | publishes (server) and takes (client) of the two topics of an action |
 | `ros2_udp_rcvbuf_drop_total{port,comm}` | counter | `tp_btf/udp_fail_queue_rcv_skb`, keyed by local port |
 | `ros2_topic_expected_hz{topic}` | gauge | from `expectations.yaml`; no `host` |
 | `ros2_topic_expected_takers{topic}` | gauge | optional: hosts expected to take the topic |
@@ -326,6 +387,7 @@ probes:
 topics:
   exclude: [/parameter_events, /rosout]
 histogram_buckets_seconds: [0.0095, 0.0098, 0.0102, 0.0105, 0.011, 0.0125, 0.0196, 0.0204, 0.0327, 0.034, 0.049, 0.051, 0.095, 0.098, 0.102, 0.105, 0.11, 0.125, 0.196, 0.204, 0.49, 0.51, 0.95, 0.98, 1.02, 1.05, 1.1, 1.25, 1.96, 2.04, 5]
+action_duration_buckets_seconds: [0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600, 1800]   # goal request to result response
 exporter:
   mode: inprocess             # inprocess | external
   listen: 0.0.0.0:9477
@@ -483,6 +545,12 @@ Cost is per host and does not grow with the number of hosts on the domain; serie
 7. **Exporter sinks**: Prometheus text only in phase 1; OTLP push and a ROS topic sink are the motivating cases for the external exporter mode.
 8. Linux-only; `CAP_BPF` + `CAP_PERFMON` (+ `CAP_SYS_PTRACE` for identity); containerised nodes need the shim resolved through `/proc/<pid>/root`.
 9. Offsets are ABI, not API; the per-architecture table checked against mainline in CI and the runtime identifier check are the mitigation until a stable hook exists.
+10. **Message sizes** (payload of a publish, a request, a response, the goal and result of an action) are not observable at the shim: rmw is handed a typed struct, and the serialized size only exists inside the vendor library.
+    Getting it needs either a probe per RMW implementation on its serialization path, which gives up the one-probe-covers-all property of §4.2, or a size that rmw reports itself (§12).
+    The bytes on the socket are not a substitute: one DDS participant multiplexes all its endpoints over a few sockets.
+11. **Actions** (§4.5): a goal is timed only when it starts while the probes are attached and when the process that sent the goal requests the result; the duration ends with the result response, so it includes the wait for a result that is requested late.
+    Goal ids, `accepted` and `status` are read at offset 0 of the action messages, the layout rosidl gives every action; unlike the rmw structs it is not checked in CI beyond the end-to-end test with one action type on rclcpp and rclpy.
+    Lost requests and responses are a difference between the two sides, not a counter (same reason as item 4).
 
 ## 12. Implications for ROS 2 mainline
 
@@ -490,6 +558,7 @@ Cost is per host and does not grow with the number of hosts on the domain; serie
   Confirm whether the shipped `liblttng-ust` carries SDT notes (`readelf -n libtracetools.so | grep stapsdt`) so the ros2_tracing points double as USDT probes; otherwise uprobes on the `ros_trace_*` symbols.
 - Items 1–2 and 5 above are the argument for a small, stable, client-library-independent hook in mainline: an `rcl`-level emission API (or an opt-in counter in the `rmw_implementation` shim) covering intra-process publishes, QoS events (`MESSAGE_LOST`, deadline missed) and the resolved domain ID / node name, which no out-of-process observer can reach today.
 - Cross-host observability would be simpler if `rmw_message_info_t` guaranteed `publication_sequence_number` across vendors; today it is the only portable link between a publisher on one host and a taker on another.
+- Item 10 (message sizes) is one more candidate for that hook: the serialized size of a message is known to every RMW implementation at publish, take, send and take of a request or response, and to nothing outside it.
 - Everything in §4–§9 works against current Debian binaries without upstream changes.
 
 ## 13. Implementation notes (rev. 4)

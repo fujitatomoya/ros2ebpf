@@ -19,6 +19,7 @@ topics:
     - /parameter_events
     - /rosout
 histogram_buckets_seconds: [0.001, 0.01, 0.1, 1]
+action_duration_buckets_seconds: [0.5, 5, 60]
 exporter:
   mode: external
   listen: 127.0.0.1:9477

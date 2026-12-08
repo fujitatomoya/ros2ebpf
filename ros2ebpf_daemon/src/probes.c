@@ -37,6 +37,7 @@ static const struct prog_def prog_defs[] = {
     { FAM_TAKE,     "rmw_take_with_info_enter",  "rmw_take_with_info",         0 },
     { FAM_TAKE,     "rmw_take_with_info_exit",   "rmw_take_with_info",         1 },
     { FAM_SERVICES, "rmw_send_request_enter",    "rmw_send_request",           0 },
+    { FAM_SERVICES, "rmw_send_request_exit",     "rmw_send_request",           1 },
     { FAM_SERVICES, "rmw_take_response_enter",   "rmw_take_response",          0 },
     { FAM_SERVICES, "rmw_take_response_exit",    "rmw_take_response",          1 },
     { FAM_SERVICES, "rmw_take_request_enter",    "rmw_take_request",           0 },
@@ -274,7 +275,9 @@ static int register_shim(struct probes *p, const struct shim *in)
         return -ENOSPC;
     }
     if (p->active_off && (p->active_off->name_off != in->off->name_off ||
-                          p->active_off->msginfo_pubseq != in->off->msginfo_pubseq)) {
+                          p->active_off->msginfo_pubseq != in->off->msginfo_pubseq ||
+                          p->active_off->svcinfo_reqid != in->off->svcinfo_reqid ||
+                          p->active_off->reqid_seq != in->off->reqid_seq)) {
         log_error("shim %s (%s/%s) has different struct offsets than the active table %s; "
                   "mixed layouts on one host are not supported, skipping it",
                   in->path, in->distro, in->arch, p->offset_table);
@@ -550,8 +553,10 @@ int probes_total_expected(const struct probes *p)
 
 /* The counts of hist[] only mean something with the bounds they were recorded under: start the
  * histograms (and their _sum) again, the other counters go on. As in probes_write_filters(), a hit
- * that lands between lookup and update can be lost. */
-static void clear_histograms(struct probes *p)
+ * that lands between lookup and update can be lost. Publishers hold the publish period
+ * (histogram_buckets_seconds), clients and services the goal duration of an action
+ * (action_duration_buckets_seconds): `publishers` says which of the two changed. */
+static void clear_histograms(struct probes *p, int publishers)
 {
     int fd = bpf_map__fd(p->rmw->maps.endpoints);
     struct ros2ebpf_endpoint_key k, next;
@@ -563,12 +568,17 @@ static void clear_histograms(struct probes *p)
         struct ros2ebpf_endpoint_stats st;
         if (bpf_map_lookup_elem(fd, &k, &st))
             continue;
+        if ((st.kind == ROS2EBPF_KIND_PUBLISHER) != publishers)
+            continue;
+        if (!publishers && st.role != ROS2EBPF_ROLE_GET_RESULT)
+            continue;
         st.period_sum_ns = 0;
         memset(st.hist, 0, sizeof(st.hist));
         if (bpf_map_update_elem(fd, &k, &st, BPF_EXIST) == 0)
             n++;
     }
-    log_info("histogram bounds changed: histograms of %d endpoints restarted from zero", n);
+    log_info("%s bounds changed: histograms of %d endpoints restarted from zero",
+             publishers ? "publish period" : "action goal duration", n);
 }
 
 int probes_write_config(struct probes *p, const struct config *cfg)
@@ -578,6 +588,9 @@ int probes_write_config(struct probes *p, const struct config *cfg)
     c.nbuckets = (__u32)cfg->n_buckets;
     for (int i = 0; i < cfg->n_buckets; i++)
         c.bounds_ns[i] = (__u64)(cfg->buckets[i] * 1e9 + 0.5);
+    c.action_nbuckets = (__u32)cfg->n_action_buckets;
+    for (int i = 0; i < cfg->n_action_buckets; i++)
+        c.action_bounds_ns[i] = (__u64)(cfg->action_buckets[i] * 1e9 + 0.5);
     const struct offset_entry *off = p->active_off ? p->active_off : offsets_host_default();
     offsets_apply(off, &c);
     c.default_flags = cfg->seq_gap_all ? ROS2EBPF_F_SEQ_GAP : 0;
@@ -591,7 +604,10 @@ int probes_write_config(struct probes *p, const struct config *cfg)
         return rc;
     }
     if (had_old && (old.nbuckets != c.nbuckets || memcmp(old.bounds_ns, c.bounds_ns, sizeof(c.bounds_ns))))
-        clear_histograms(p);
+        clear_histograms(p, 1);
+    if (had_old && (old.action_nbuckets != c.action_nbuckets ||
+                    memcmp(old.action_bounds_ns, c.action_bounds_ns, sizeof(c.action_bounds_ns))))
+        clear_histograms(p, 0);
     return 0;
 }
 

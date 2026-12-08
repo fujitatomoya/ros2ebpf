@@ -502,6 +502,88 @@
       "options": {}
     },
     {
+      "id": 13,
+      "type": "timeseries",
+      "title": "Action goals and results (5m, server side)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 30,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (action, host, status) (increase(ros2_rmw_action_result_total{robot=\"$robot\",side=\"server\"}[5m]))",
+          "legendFormat": "{{status}} {{action}} @ {{host}}",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (action, host) (increase(ros2_rmw_action_goal_total{robot=\"$robot\",side=\"server\",accepted=\"false\"}[5m]))",
+          "legendFormat": "rejected {{action}} @ {{host}}",
+          "refId": "B"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "id": 14,
+      "type": "timeseries",
+      "title": "Action goal duration (p50 / p95, goal request to result)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 30,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le, action, host) (rate(ros2_rmw_action_goal_duration_seconds_bucket{robot=\"$robot\",side=\"server\"}[5m])))",
+          "legendFormat": "p50 {{action}} @ {{host}}",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le, action, host) (rate(ros2_rmw_action_goal_duration_seconds_bucket{robot=\"$robot\",side=\"server\"}[5m])))",
+          "legendFormat": "p95 {{action}} @ {{host}}",
+          "refId": "B"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
       "id": 12,
       "type": "table",
       "title": "Processes",
@@ -511,7 +593,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 30,
+        "y": 38,
         "w": 24,
         "h": 8
       },

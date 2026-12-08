@@ -40,11 +40,11 @@ I ros2ebpfd 0.1.0 starting: host=main machine_id=… distro=ubuntu-26.04 arch=x8
 I shim <workspace>/install/rmw_implementation/lib/librmw_implementation.so: distro=rolling arch=x86_64 dev=… ino=… (config)
 I probe family publish enabled: 2/2 links
 I probe family take enabled: 2/2 links
-I probe family services enabled: 6/6 links
+I probe family services enabled: 7/7 links
 I probe family udp_drops enabled
 I metrics at http://0.0.0.0:9477/metrics
 I control socket at /run/ros2ebpf/control.sock
-I ready: 16/16 probe links attached, 1 shim(s), offset table rolling/x86_64
+I ready: 17/17 probe links attached, 1 shim(s), offset table rolling/x86_64
 ```
 
 ## Day-2 operations

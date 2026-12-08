@@ -4,7 +4,7 @@
 
 See the [overview slide deck](https://raw.githack.com/fujitatomoya/ros2ebpf/rolling/docs/overview.html) ([PDF](docs/overview.pdf), [source](docs/overview.md)) for an introduction.
 
-`ros2ebpf` gives you publish / take / service-call rates, drop indicators and per-process identity for every ROS 2 process on a host, **without touching, rebuilding or restarting the nodes**.
+`ros2ebpf` gives you publish / take / service-call rates, action goals, results and durations, drop indicators and per-process identity for every ROS 2 process on a host, **without touching, rebuilding or restarting the nodes**.
 A small daemon (`ros2ebpfd`) attaches eBPF uprobes to the shipped `librmw_implementation.so`, aggregates in kernel maps, and serves Prometheus metrics.
 It runs on demand: `ros2 ebpf start` when you want to look at a robot, `ros2 ebpf stop` when you are done, the same way `ros2 daemon` is started by request.
 Alert rules, Grafana dashboards and a Kubernetes DaemonSet for whole-cluster statistics are included.
@@ -13,6 +13,7 @@ Alert rules, Grafana dashboards and a Kubernetes DaemonSet for whole-cluster sta
 ros2_rmw_publish_total{host="main",robot="amr-07",domain_id="5",comm="talker",topic="/chatter"} 1181
 ros2_rmw_take_total{host="perception",robot="amr-07",domain_id="5",comm="listener",topic="/chatter"} 1180
 ros2_rmw_service_request_total{host="main",robot="amr-07",domain_id="5",comm="add_two_ints_se",service="/add_two_ints",side="server"} 212
+ros2_rmw_action_result_total{host="main",robot="amr-07",domain_id="5",comm="fibonacci_actio",action="/fibonacci",side="server",status="succeeded"} 17
 ros2_process_info{host="main",robot="amr-07",comm="talker",pid="4211",domain_id="5",rmw="rmw_fastrtps_cpp",container="",localhost_only="false"} 1
 ```
 
@@ -72,6 +73,7 @@ Every `rmw_*` entry point receives a public handle whose first fields are `{impl
 The probe reads the name once per handle, keys counters by `(pid, handle)`, and the exporter joins them with per-process identity (`comm`, `domain_id`, container) at scrape time.
 Per-robot identity (`robot=`) is added by the collector (Grafana Alloy / Prometheus agent) on `remote_write`.
 Counters live with the endpoint: a destroyed publisher's series disappears, and the server side of a one-shot client is the durable record of the call.
+An action is three services and two topics for rmw (`<action>/_action/send_goal`, `…/feedback`, …): the probe recognises them by name and reads the goal id, the acceptance and the result status from the messages, which gives goals, results by status and the time from goal to result per action, on the client and on the server ([docs/metrics.md](docs/metrics.md#action-metrics)).
 The daemon runs on request, not permanently: while it runs every probed `rmw_*` call pays the BPF program (the cost model is in [docs/design.md](docs/design.md#10-cost-model)), so it is started when statistics are wanted and stopped when they are not.
 
 Components:
@@ -157,7 +159,7 @@ Every other key has a working default; they are all described in [docs/configura
 
 ```bash
 ros2 ebpf start
-ros2 ebpf status -v                   # Healthy=yes, Links 16/16
+ros2 ebpf status -v                   # Healthy=yes, Links 17/17
 ```
 
 In the container everything is root.
@@ -169,11 +171,11 @@ I ros2ebpfd 0.1.0 starting: host=main machine_id=… distro=ubuntu-26.04 arch=x8
 I shim <workspace>/install/rmw_implementation/lib/librmw_implementation.so: distro=rolling arch=x86_64 dev=… ino=… (config)
 I probe family publish enabled: 2/2 links
 I probe family take enabled: 2/2 links
-I probe family services enabled: 6/6 links
+I probe family services enabled: 7/7 links
 I probe family udp_drops enabled
 I metrics at http://0.0.0.0:9477/metrics
 I control socket at /run/ros2ebpf/control.sock
-I ready: 16/16 probe links attached, 1 shim(s), offset table rolling/x86_64
+I ready: 17/17 probe links attached, 1 shim(s), offset table rolling/x86_64
 ```
 
 ### Run the demo nodes

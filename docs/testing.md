@@ -4,8 +4,8 @@
 
 | Test | What it covers | Run |
 |---|---|---|
-| `ros2ebpf_exporter/test/test_render.c` | rendering from an in-memory snapshot: aggregation by label set, exclusion tombstones, unresolved/unnamed endpoints, escaping, cumulative histogram with `+Inf`/`_sum`/`_count`, service sides, UDP attribution, expectations, process/host info, self-health, `robot`/`rmw` labels, `expectations.yaml` parser | `colcon test --packages-select ros2ebpf_exporter` |
-| `ros2ebpf_daemon/test/test_config.c` | full `config.yaml` parse, defaults, `seq_gap: all`, empty lists clearing defaults, invalid values, immutable-key diff, offset table lookup, distro-from-path, ELF symbol check | `colcon test --packages-select ros2ebpf_daemon` |
+| `ros2ebpf_exporter/test/test_render.c` | rendering from an in-memory snapshot: aggregation by label set, exclusion tombstones, unresolved/unnamed endpoints, escaping, cumulative histogram with `+Inf`/`_sum`/`_count`, service sides, UDP attribution, expectations, process/host info, self-health, `robot`/`rmw` labels, `expectations.yaml` parser; actions: the `action` label from the five `_action` names, client and server sides, goals by `accepted`, results by `status` (zero series included), goal-duration histogram on its own bounds, feedback and status topics, raw service and topic series kept, a name that only looks like an action | `colcon test --packages-select ros2ebpf_exporter` |
+| `ros2ebpf_daemon/test/test_config.c` | full `config.yaml` parse, defaults, `seq_gap: all`, empty lists clearing defaults, invalid values, immutable-key diff, `action_duration_buckets_seconds`, offset table lookup (four offsets), distro-from-path, ELF symbol check | `colcon test --packages-select ros2ebpf_daemon` |
 | `ros2ebpf/test/test_api.py` | unix-socket JSON-RPC client against a fake daemon, transports from host specs, `fleet.yaml`, target resolution, table formatting, rate computation (aggregation, filters, tombstones) | `colcon test --packages-select ros2ebpf` (or `cd ros2ebpf && pytest`) |
 | `ros2ebpf/test/test_verbs.py` | config get/set on a file, value coercion, status table, ELF parser on libc and (if present) a real shim | same |
 | `ros2ebpf/test/test_monitor.py` | the `ros2 ebpf monitor` view model: rates and sparkline history, processes and health views, filter and sort, styles (gaps highlighted, idle dimmed, unhealthy red), `--once` output | same |
@@ -19,11 +19,12 @@ The whole CI script, including the end-to-end test below, runs locally in the de
 `end_to_end` in `scripts/github_workflows.sh`, in the `rolling` job of `.github/workflows/ci.yaml` (privileged `tomoyafujita/ros2dev:rolling` container in the host pid namespace, so the BPF programs load on the runner kernel and the daemon can resolve the pids they report).
 Everything is built from mainline source first (section 1).
 
-Scenario: the daemon with a static shim on the mainline-built `librmw_implementation.so` (`offset table rolling/<arch>`); the mainline `demo_nodes_cpp` `talker`, `listener`, `add_two_ints_server` and a client every second in domain 5, in the same container.
+Scenario: the daemon with a static shim on the mainline-built `librmw_implementation.so` (`offset table rolling/<arch>`); the mainline `demo_nodes_cpp` `talker`, `listener`, `add_two_ints_server` and a client every second in domain 5, in the same container; the mainline `action_tutorials_cpp` `fibonacci_action_server` (rclcpp, the C++ message structs) and an rclpy client (the C ones) that sends a goal of order 3, one the server rejects (order 50), then a goal every few seconds.
 Assertions on `ros2ebpf-ctl metrics`:
 
 - publish / take counters for `/chatter` with `host`, `domain_id=5`, `comm`, growing over 3 s;
 - service request and response counters on the server side;
+- actions on `/fibonacci`: `send_goal` and `get_result` requests on both sides, a goal accepted, exactly one rejected (client and server), a result `succeeded` on both sides and none `aborted`, feedback published and taken, the raw `/fibonacci/_action/send_goal` service series still there, and a mean goal duration between 1.5 and 4 s on both sides (the server sleeps 1 s per step);
 - publish-period histogram populated;
 - `/rosout` excluded by default;
 - `ros2_process_info` carries the pid, an `rmw_*` implementation and the domain;
@@ -35,7 +36,7 @@ Assertions on `ros2ebpf-ctl metrics`:
 - `disable take` turns the family off and `status -q` stays 0; `enable take` re-attaches 2/2 links;
 - counters survive `ros2 ebpf stop` + `ros2 ebpf start` (pinned maps);
 - `ros2 ebpf status` and `ros2 ebpf top --once` (mainline ros2cli) against the daemon, and `ros2 ebpf doctor` reporting the pid namespace of the daemon;
-- changed `histogram_buckets_seconds`: histograms restart from zero on reload and on restart, the publish counter goes on; a reload without a change keeps them;
+- changed `histogram_buckets_seconds`: histograms restart from zero on reload and on restart, the publish counter goes on; a reload without a change keeps them; the goal-duration histogram follows `action_duration_buckets_seconds` only (kept when the publish bounds change, restarted when its own do);
 - `ros2ebpf-exporter --once` reads the daemon's maps, and refuses a map of another size or ABI.
 
 `pid_namespaces`, the next step of the script, runs nodes in another pid namespace than the daemon's (made with `unshare`, one domain per node):
@@ -55,19 +56,35 @@ PASS /rosout excluded
 PASS process identity
 PASS host info with the rolling offset table
 PASS no name read failures
-PASS counter grows (10 -> 13)
-PASS exited processes are swept (3 process series)
+PASS action: goal requests on the server side
+PASS action: goal requests on the client side
+PASS action: goal accepted (server)
+PASS action: goal rejected once (server)
+PASS action: goal rejected once (client)
+PASS action: result succeeded (server)
+PASS action: result succeeded (client)
+PASS action: no aborted result
+PASS action: feedback published by the server
+PASS action: feedback taken by the client
+PASS action: endpoints stay in the service series
+PASS action: goal duration on the server side (10.00362 s over 5 goals)
+PASS action: goal duration on the client side (10.0091324 s over 5 goals)
+PASS counter grows (11 -> 14)
+PASS exited processes are swept (5 process series)
 PASS disable take -> family off
 PASS status stays healthy (family no longer requested)
 PASS enable take -> 2/2 links
-PASS counters survived daemon restart (13 -> 16)
-PASS reset: counters restarted from zero (16 -> 2)
+PASS counters survived daemon restart (14 -> 18)
+PASS reset: counters restarted from zero (18 -> 2)
 PASS process identity resolved again after reset
 PASS status healthy after reset
 PASS doctor reports the pid namespace of the daemon
 PASS curses monitor under a pty: endpoints, processes and health views, quit with q
 PASS reload without a change keeps the histogram (25 -> 25)
 PASS reload with other bounds restarts the histogram (25 -> 0), counter goes on (26 -> 26)
+PASS reload with other publish bounds keeps the goal duration histogram (13 -> 13)
+PASS reload with other action bounds restarts the goal duration histogram (13 -> 0)
+PASS action: goal duration with the new bounds
 PASS restart with other bounds restarts the histogram (8 -> 0), counter goes on (34 -> 34)
 PASS external exporter reads the maps
 PASS exporter refuses a map of another size
@@ -75,7 +92,7 @@ PASS exporter refuses a map of another ABI
 e2e: all checks passed
 PASS child namespace: talker counted
 PASS child namespace: listener counted
-PASS child namespace: pid is the daemon's (2600213, 3 inside)
+PASS child namespace: pid is the daemon's (2792593, 3 inside)
 PASS child namespace: exit swept
 PASS nested daemon: talker of its own namespace counted
 PASS nested daemon: talker of a child namespace counted
@@ -96,7 +113,7 @@ curl -s localhost:9477/metrics | grep chatter
 ros2 ebpf stop
 ```
 
-Expect `16/16 probe links` (one shim) and `ros2_rmw_publish_total{...topic="/chatter"}`; the daemon log is in `~/.ros/log/ros2ebpfd.log`.
+Expect `17/17 probe links` (one shim) and `ros2_rmw_publish_total{...topic="/chatter"}`; the daemon log is in `~/.ros/log/ros2ebpfd.log`.
 
 ## 4. Multi-host test plan (manual)
 

@@ -409,6 +409,10 @@ static struct json_object *config_json(struct daemon *d)
     for (int i = 0; i < c->n_buckets; i++)
         json_object_array_add(hb, json_object_new_double(c->buckets[i]));
     json_object_object_add(o, "histogram_buckets_seconds", hb);
+    struct json_object *ab = json_object_new_array();
+    for (int i = 0; i < c->n_action_buckets; i++)
+        json_object_array_add(ab, json_object_new_double(c->action_buckets[i]));
+    json_object_object_add(o, "action_duration_buckets_seconds", ab);
     struct json_object *exo = json_object_new_object();
     json_object_object_add(exo, "mode", jstr(c->exporter_mode));
     json_object_object_add(exo, "listen", jstr(c->exporter_listen));
