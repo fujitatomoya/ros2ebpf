@@ -34,7 +34,7 @@ Assertions on `ros2ebpf-ctl metrics`:
 - short-lived client processes are swept (bounded number of process series);
 - `disable take` turns the family off and `status -q` stays 0; `enable take` re-attaches 2/2 links;
 - counters survive `ros2 ebpf stop` + `ros2 ebpf start` (pinned maps);
-- `ros2 ebpf status` and `ros2 ebpf top --once` (mainline ros2cli) against the daemon;
+- `ros2 ebpf status` and `ros2 ebpf top --once` (mainline ros2cli) against the daemon, and `ros2 ebpf doctor` reporting the pid namespace of the daemon;
 - changed `histogram_buckets_seconds`: histograms restart from zero on reload and on restart, the publish counter goes on; a reload without a change keeps them;
 - `ros2ebpf-exporter --once` reads the daemon's maps, and refuses a map of another size or ABI.
 
@@ -43,7 +43,7 @@ Assertions on `ros2ebpf-ctl metrics`:
 - daemon in the container's namespace, talker and listener in a child namespace (a container seen from its host): both counted, `ros2_process_info` has the daemon's number of the pid, and the exit is swept;
 - daemon in a nested namespace (a WSL2 distro, a kind node): a talker in the same namespace and one in a child of it are counted, one outside is not, and no pid stays unresolved.
 
-Last verified run (kernel 7.0 host, ros2dev:rolling container, mainline source):
+Last verified run (kernel 7.0 host, ros2dev:rolling container, mainline source), `end_to_end` and `pid_namespaces`:
 
 ```
 PASS talker publishes /chatter in domain 5
@@ -55,13 +55,34 @@ PASS /rosout excluded
 PASS process identity
 PASS host info with the rolling offset table
 PASS no name read failures
-PASS counter grows (9 -> 12)
+PASS counter grows (10 -> 13)
 PASS exited processes are swept (3 process series)
 PASS disable take -> family off
 PASS status stays healthy (family no longer requested)
 PASS enable take -> 2/2 links
-PASS counters survived daemon restart (13 -> 17)
+PASS counters survived daemon restart (13 -> 16)
+PASS reset: counters restarted from zero (16 -> 2)
+PASS process identity resolved again after reset
+PASS status healthy after reset
+PASS doctor reports the pid namespace of the daemon
+PASS curses monitor under a pty: endpoints, processes and health views, quit with q
+PASS reload without a change keeps the histogram (25 -> 25)
+PASS reload with other bounds restarts the histogram (25 -> 0), counter goes on (26 -> 26)
+PASS restart with other bounds restarts the histogram (8 -> 0), counter goes on (34 -> 34)
+PASS external exporter reads the maps
+PASS exporter refuses a map of another size
+PASS exporter refuses a map of another ABI
 e2e: all checks passed
+PASS child namespace: talker counted
+PASS child namespace: listener counted
+PASS child namespace: pid is the daemon's (2600213, 3 inside)
+PASS child namespace: exit swept
+PASS nested daemon: talker of its own namespace counted
+PASS nested daemon: talker of a child namespace counted
+PASS nested daemon: talker outside not counted
+PASS nested daemon: 2 processes, no unresolved pid
+PASS nested daemon: outside talker was running
+pid namespaces: all checks passed
 ```
 
 ## 3. Quick check in the development container (the [README demo](../README.md#demo-talker-listener-and-a-service))

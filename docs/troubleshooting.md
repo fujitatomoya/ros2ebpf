@@ -18,7 +18,7 @@ Then:
 | `shim … is not a usable librmw_implementation.so: missing …` | wrong path (vendor library instead of the shim?) |
 | `ros2 ebpf status`: `cannot connect … Permission denied` | add your user to group `ros2ebpf`, or use `sudo` ([cli.md](cli.md#start-and-privileges)) |
 | `pinned maps have ABI N … recreating` | upgrade changed the map layout; counters reset once |
-| `ros2ebpf-exporter`: `the maps belong to a ros2ebpfd of another version` | the exporter and the daemon have different map ABIs: install the same version of both |
+| `ros2ebpf-exporter`: `the maps belong to a ros2ebpfd of another version` | the exporter and the daemon have different map ABIs: install the same version of both (`ros2ebpfd --version` and `ros2ebpf-exporter --version` print the map ABI, the daemon also exports it as `ros2ebpf_map_abi`) |
 | counters for a one-shot client never appear | endpoint counters are deleted with the endpoint; look at the server side (`side="server"`) |
 | many `pid … exited: removed 0 endpoints` | normal: `rmw_destroy_*` already removed them at clean shutdown |
 | a node started before the daemon shows nothing | it is counted from its next `rmw_*` call: the uprobe lives on the library's inode, not on a process; a node that only publishes intra-process never calls `rmw_publish` |

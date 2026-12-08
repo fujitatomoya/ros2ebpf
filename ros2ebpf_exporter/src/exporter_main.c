@@ -99,7 +99,7 @@ int main(int argc, char **argv)
         case 'e': exp_path = optarg; break;
         case 'm': rmw_label = 1; break;
         case '1': once = 1; break;
-        case 'V': printf("ros2ebpf-exporter %s\n", ROS2EBPF_EXPORTER_VERSION); return 0;
+        case 'V': printf("ros2ebpf-exporter %s (map ABI %d)\n", ROS2EBPF_EXPORTER_VERSION, ROS2EBPF_MAP_ABI); return 0;
         default: usage(argv[0]); return c == 'h' ? 0 : 2;
         }
     }
