@@ -127,7 +127,10 @@ static const volatile struct ros2ebpf_endpoint_stats zero_stats = {};
  * the maps and events is the one of that namespace, the one the daemon resolves through /proc.
  * bpf_get_current_pid_tgid() gives the pid of the initial namespace instead, which is a
  * different number when the daemon's namespace is a nested one: a WSL2 distro, a node of a kind
- * cluster, a container without host pid. 0/0 (not set) keeps the initial-namespace pid. */
+ * cluster, a container without host pid.
+ * 0/0 keeps the initial-namespace pid: the daemon leaves it so when it runs in the initial
+ * namespace itself (bare metal, --pid host, hostPID: true), where that pid is already the right
+ * one for every task, containers included, at no extra cost per hit. */
 const volatile __u64 pidns_dev = 0;
 const volatile __u64 pidns_ino = 0;
 
@@ -153,34 +156,26 @@ static __always_inline __u32 pid_nr_in_daemon_ns(const struct pid *pid)
     return 0;
 }
 
-/* Slow path of cur_pid_tgid(): the task is not itself in the daemon's namespace. It is in a
- * descendant (a container or pod, seen from a daemon in the host's), or outside (0). */
-static __noinline __u64 cur_pid_tgid_descendant(void)
+/* Slow path of cur_pid(): the task is not itself in the daemon's namespace. It is in a
+ * descendant (a container or pod, seen from a daemon in a nested namespace), or outside (0). */
+static __noinline __u32 cur_pid_descendant(void)
 {
     struct task_struct *task = (struct task_struct *)bpf_get_current_task();
-    __u32 tgid = pid_nr_in_daemon_ns(BPF_CORE_READ(task, group_leader, thread_pid));
 
-    if (!tgid)
-        return 0;
-    return ((__u64)tgid << 32) | pid_nr_in_daemon_ns(BPF_CORE_READ(task, thread_pid));
+    return pid_nr_in_daemon_ns(BPF_CORE_READ(task, group_leader, thread_pid));
 }
 
-/* tgid (<< 32) | tid in the daemon's pid namespace, or 0 for a task that is neither in it nor in
- * one of its descendants (the daemon cannot see it in /proc, so it is not counted).
+/* The process id (tgid) in the daemon's pid namespace, or 0 for a task that is neither in it nor
+ * in one of its descendants (the daemon cannot see it in /proc, so it is not counted).
  * bpf_get_ns_current_pid_tgid() only succeeds for a task whose own namespace is the daemon's. */
-static __always_inline __u64 cur_pid_tgid(void)
-{
-    if (!pidns_ino)
-        return bpf_get_current_pid_tgid();
-    struct bpf_pidns_info ns = {};
-    if (bpf_get_ns_current_pid_tgid(pidns_dev, pidns_ino, &ns, sizeof(ns)) == 0)
-        return ((__u64)ns.tgid << 32) | ns.pid;
-    return cur_pid_tgid_descendant();
-}
-
 static __always_inline __u32 cur_pid(void)
 {
-    return (__u32)(cur_pid_tgid() >> 32);
+    if (!pidns_ino)
+        return (__u32)(bpf_get_current_pid_tgid() >> 32);
+    struct bpf_pidns_info ns = {};
+    if (bpf_get_ns_current_pid_tgid(pidns_dev, pidns_ino, &ns, sizeof(ns)) == 0)
+        return ns.tgid;
+    return cur_pid_descendant();
 }
 
 static __always_inline void announce_pid(__u32 pid, __u64 now)
@@ -282,6 +277,10 @@ lookup_or_create(__u64 handle, __u8 kind, __u64 now)
         return NULL;
     return st;
 }
+
+/* record_interval() bounds the bucket index for the verifier with a mask */
+_Static_assert((ROS2EBPF_HIST_BUCKETS & (ROS2EBPF_HIST_BUCKETS - 1)) == 0,
+               "ROS2EBPF_HIST_BUCKETS must be a power of two");
 
 static __always_inline void record_interval(struct ros2ebpf_endpoint_stats *st, __u64 now)
 {
@@ -478,9 +477,12 @@ int BPF_UPROBE(rmw_destroy_service_enter) { return on_destroy(ctx); }
 SEC("tp_btf/sched_process_exit")
 int BPF_PROG(sched_process_exit, struct task_struct *p)
 {
-    __u64 id = cur_pid_tgid();
-    __u32 tgid = id >> 32, tid = (__u32)id;
-    if (!tgid || tgid != tid)
+    /* only the exit of the thread group leader; a task is the leader in every namespace or in none */
+    __u64 id = bpf_get_current_pid_tgid();
+    if ((__u32)(id >> 32) != (__u32)id)
+        return 0;
+    __u32 tgid = cur_pid();
+    if (!tgid)
         return 0;
     if (bpf_map_delete_elem(&seen_pids, &tgid) != 0)
         return 0;                            /* never produced an endpoint hit */

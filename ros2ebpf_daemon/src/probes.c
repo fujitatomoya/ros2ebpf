@@ -109,13 +109,20 @@ static int open_load(struct probes *p)
     if (!p->rmw)
         return -errno ? -errno : -EINVAL;
     /* pids in the maps are the ones of our pid namespace, the one /proc shows us (see
-     * pidns_dev/pidns_ino in rmw_probes.bpf.c) */
+     * pidns_dev/pidns_ino in rmw_probes.bpf.c). In the initial namespace the programs need no
+     * translation, so the rodata stays 0 there. */
     struct stat ns;
+    p->pidns_ino = 0;
+    p->pidns_initial = 0;
     if (stat("/proc/self/ns/pid", &ns) == 0) {
-        p->rmw->rodata->pidns_dev = ns.st_dev;
-        p->rmw->rodata->pidns_ino = ns.st_ino;
-        log_info("pid namespace: dev=%u:%u ino=%llu", major(ns.st_dev), minor(ns.st_dev),
-                 (unsigned long long)ns.st_ino);
+        p->pidns_ino = ns.st_ino;
+        p->pidns_initial = ns.st_ino == PROC_PID_INIT_INO;
+        if (!p->pidns_initial) {
+            p->rmw->rodata->pidns_dev = ns.st_dev;
+            p->rmw->rodata->pidns_ino = ns.st_ino;
+        }
+        log_info("pid namespace: dev=%u:%u ino=%llu (%s)", major(ns.st_dev), minor(ns.st_dev),
+                 (unsigned long long)ns.st_ino, p->pidns_initial ? "initial" : "nested");
     } else {
         log_warn("cannot stat /proc/self/ns/pid (%s): pids are the initial namespace's, "
                  "which /proc only matches when the daemon runs in it", strerror(errno));

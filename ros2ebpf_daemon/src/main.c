@@ -217,6 +217,11 @@ static struct json_object *status_json(struct daemon *d)
     json_object_object_add(o, "pin_root", jstr(d->cfg.pin_root));
     json_object_object_add(o, "offset_table", jstr(p->offset_table));
     json_object_object_add(o, "maps_recreated_at_start", json_object_new_boolean(p->wiped));
+    /* the namespace whose processes are counted (with its descendants): `ros2 ebpf doctor` reports it */
+    struct json_object *pidns = json_object_new_object();
+    json_object_object_add(pidns, "ino", json_object_new_int64((int64_t)p->pidns_ino));
+    json_object_object_add(pidns, "initial", json_object_new_boolean(p->pidns_initial));
+    json_object_object_add(o, "pid_namespace", pidns);
 
     struct json_object *shims = json_object_new_array();
     for (int i = 0; i < p->n_shims; i++) {
