@@ -8,6 +8,10 @@ The `ros2 ebpf` CLI, `ros2ebpf-ctl` and any other client talk to `ros2ebpfd` wit
 | ssh | `ssh <host> ros2ebpf-ctl rpc` | the same line protocol over the ssh pipes; no daemon-side network listener |
 | http | `POST /rpc` on `control.http` (e.g. `0.0.0.0:9478`), `GET /status` | off by default; **no authentication**, firewall it to the robot's LAN |
 
+A unix (or ssh) connection carries any number of requests, one line each, answered in order; it may stay open between them for as long as the client likes.
+The daemon serves every connection without waiting for the others: a client that stays connected, is slow or silent delays nobody else (#20).
+A request is at most 65535 bytes; an HTTP connection carries one request.
+
 A request:
 
 ```json

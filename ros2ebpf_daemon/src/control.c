@@ -3,6 +3,9 @@
  * JSON-RPC 2.0 over a unix socket (and optionally HTTP). One request per
  * line, one response per line. The socket is group-accessible (0660, group
  * `ros2ebpf` when it exists) so `ros2 ebpf` can run unprivileged.
+ *
+ * Only the protocol is here: the connections are the exporter library's server.c, so a client
+ * that keeps its connection open (`ros2 ebpf monitor`) does not hold the daemon's loop (#20).
  */
 #include <errno.h>
 #include <grp.h>
@@ -127,114 +130,73 @@ struct json_object *control_dispatch(struct control *c, struct json_object *req)
     return resp;
 }
 
-static int write_all(int fd, const char *p, size_t n)
+int control_attach(struct control *c, struct ros2ebpf_server *srv)
 {
-    while (n) {
-        ssize_t w = send(fd, p, n, MSG_NOSIGNAL);
-        if (w < 0) {
-            if (errno == EINTR)
-                continue;
-            return -errno;
-        }
-        p += w;
-        n -= (size_t)w;
-    }
-    return 0;
+    int rc = ros2ebpf_server_add(srv, c->unix_fd, control_line_request, c, 1);
+    if (!rc && c->http_fd >= 0)
+        rc = ros2ebpf_server_add(srv, c->http_fd, control_http_request, c, 0);
+    return rc;
 }
 
-static void handle_line(struct control *c, int fd, char *line)
+static int answer_line(struct ros2ebpf_buf *out, struct json_object *resp)
 {
-    struct json_object *req = json_tokener_parse(line);
-    struct json_object *resp;
-    if (!req)
-        resp = error_response(NULL, -32700, "parse error");
-    else
-        resp = control_dispatch(c, req);
     const char *text = json_object_to_json_string_ext(resp, JSON_C_TO_STRING_PLAIN);
-    write_all(fd, text, strlen(text));
-    write_all(fd, "\n", 1);
+    int rc = ros2ebpf_buf_append(out, text, strlen(text));
+    if (!rc)
+        rc = ros2ebpf_buf_append(out, "\n", 1);
     json_object_put(resp);
-    if (req)
-        json_object_put(req);
+    return rc;
 }
 
-int control_serve_unix(struct control *c)
+ssize_t control_line_request(void *ctx, char *in, size_t len, struct ros2ebpf_buf *out,
+                             int *close_after)
 {
-    int fd = accept4(c->unix_fd, NULL, NULL, SOCK_CLOEXEC);
-    if (fd < 0)
-        return -errno;
-    struct timeval tv = { .tv_sec = 5 };
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
-    size_t cap = 65536, len = 0;
-    char *buf = malloc(cap);
-    if (!buf) {
-        close(fd);
-        return -ENOMEM;
+    struct control *c = ctx;
+    char *nl = memchr(in, '\n', len);
+    if (!nl) {
+        if (len < CONTROL_MAX_REQUEST)
+            return 0;               /* the rest of the line is on its way */
+        *close_after = 1;
+        if (answer_line(out, error_response(NULL, -32600, "invalid request: line too long")))
+            return -1;
+        return (ssize_t)len;
     }
-    for (;;) {
-        if (len == cap - 1) {
-            /* oversized request without newline */
-            handle_line(c, fd, (char *)"{}");
-            break;
-        }
-        ssize_t r = recv(fd, buf + len, cap - 1 - len, 0);
-        if (r <= 0)
-            break;
-        len += (size_t)r;
-        buf[len] = '\0';
-        char *start = buf, *nl;
-        while ((nl = strchr(start, '\n')) != NULL) {
-            *nl = '\0';
-            if (*start)
-                handle_line(c, fd, start);
-            start = nl + 1;
-        }
-        len = strlen(start);
-        memmove(buf, start, len + 1);
+    *nl = '\0';
+    if (*in) {
+        struct json_object *req = json_tokener_parse(in);
+        int rc = answer_line(out, req ? control_dispatch(c, req)
+                                      : error_response(NULL, -32700, "parse error"));
+        if (req)
+            json_object_put(req);
+        if (rc)
+            return -1;
     }
-    free(buf);
-    close(fd);
-    return 0;
+    return nl - in + 1;
 }
 
-int control_serve_http(struct control *c)
+ssize_t control_http_request(void *ctx, char *in, size_t len, struct ros2ebpf_buf *out,
+                             int *close_after)
 {
-    int fd = accept4(c->http_fd, NULL, NULL, SOCK_CLOEXEC);
-    if (fd < 0)
-        return -errno;
-    struct timeval tv = { .tv_sec = 5 };
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
-    char req[65536];
-    size_t got = 0;
-    size_t content_length = 0, header_end = 0;
-    while (got < sizeof(req) - 1) {
-        ssize_t r = recv(fd, req + got, sizeof(req) - 1 - got, 0);
-        if (r <= 0)
-            break;
-        got += (size_t)r;
-        req[got] = '\0';
-        char *he = strstr(req, "\r\n\r\n");
-        if (he) {
-            header_end = (size_t)(he - req) + 4;
-            const char *cl = strcasestr(req, "content-length:");
-            if (cl)
-                content_length = strtoul(cl + 15, NULL, 10);
-            if (got >= header_end + content_length)
-                break;
-        }
-    }
-    req[got] = '\0';
+    struct control *c = ctx;
+    *close_after = 1;
+    char *he = strstr(in, "\r\n\r\n");
+    if (!he)
+        return len < CONTROL_MAX_REQUEST ? 0 : -1;
+    size_t header_end = (size_t)(he - in) + 4, content_length = 0;
+    const char *cl = strcasestr(in, "content-length:");
+    if (cl && cl < he)
+        content_length = strtoul(cl + 15, NULL, 10);
+    if (content_length > CONTROL_MAX_REQUEST)
+        return -1;
+    if (len < header_end + content_length)
+        return 0;                   /* the rest of the body is on its way */
     char method[8] = "", path[256] = "";
-    sscanf(req, "%7s %255s", method, path);
+    sscanf(in, "%7s %255s", method, path);
 
     struct json_object *resp = NULL;
     int status = 200;
-    if (!strcmp(method, "POST") && !strcmp(path, "/rpc") && header_end) {
-        struct json_object *r = json_tokener_parse(req + header_end);
+    if (!strcmp(method, "POST") && !strcmp(path, "/rpc")) {
+        struct json_object *r = json_tokener_parse(in + header_end);
         resp = r ? control_dispatch(c, r) : error_response(NULL, -32700, "parse error");
         if (r)
             json_object_put(r);
@@ -249,14 +211,11 @@ int control_serve_http(struct control *c)
         resp = error_response(NULL, -32601, "use POST /rpc or GET /status");
     }
     const char *body = json_object_to_json_string_ext(resp, JSON_C_TO_STRING_PLAIN);
-    char head[256];
-    int n = snprintf(head, sizeof(head),
-                     "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n"
-                     "Connection: close\r\n\r\n", status, status == 200 ? "OK" : "Not Found", strlen(body) + 1);
-    write_all(fd, head, (size_t)n);
-    write_all(fd, body, strlen(body));
-    write_all(fd, "\n", 1);
+    int rc = ros2ebpf_buf_printf(out,
+                                 "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\n"
+                                 "Content-Length: %zu\r\nConnection: close\r\n\r\n%s\n",
+                                 status, status == 200 ? "OK" : "Not Found", strlen(body) + 1,
+                                 body);
     json_object_put(resp);
-    close(fd);
-    return 0;
+    return rc ? -1 : (ssize_t)len;
 }

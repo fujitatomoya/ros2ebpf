@@ -20,6 +20,7 @@ add_library(ros2ebpf_exporter STATIC
   src/maps_reader.c
   src/render.c
   src/http.c
+  src/server.c
   src/hostinfo.c
   src/expectations.c)
 target_include_directories(ros2ebpf_exporter
@@ -41,6 +42,12 @@ if(BUILD_TESTING)
   target_link_libraries(test_render PRIVATE ros2ebpf_exporter)
   ament_add_test(test_render
     COMMAND "$<TARGET_FILE:test_render>"
+    GENERATE_RESULT_FOR_RETURN_CODE_ZERO)
+  # the connections of the daemon's loop: a client that stays, is silent or does not read (#20)
+  add_executable(test_server test/test_server.c)
+  target_link_libraries(test_server PRIVATE ros2ebpf_exporter)
+  ament_add_test(test_server
+    COMMAND "$<TARGET_FILE:test_server>"
     GENERATE_RESULT_FOR_RETURN_CODE_ZERO)
 endif()
 

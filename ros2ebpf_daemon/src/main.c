@@ -4,9 +4,14 @@
  * resolves process identity, answers the control socket and (by default)
  * serves /metrics in-process through the exporter library.
  *
- * Single-threaded epoll loop over: BPF ring buffer, control socket(s),
- * metrics listener, signalfd (SIGHUP reload, SIGTERM/SIGINT stop), timerfd
- * (shim discovery, identity garbage collection).
+ * Single-threaded epoll loop over: BPF ring buffer, the connections (control
+ * socket(s) and metrics listener), signalfd (SIGHUP reload, SIGTERM/SIGINT
+ * stop), timerfd (shim discovery, identity garbage collection).
+ *
+ * The loop never waits for a peer: every connection is non-blocking and owned
+ * by the exporter library's server (ros2ebpf_server_*). A control client that
+ * stays connected, a scraper that is slow or a socket that says nothing takes
+ * nothing from the others, the ring buffer or the timer (#20).
  */
 #include <errno.h>
 #include <getopt.h>
@@ -46,6 +51,9 @@ struct daemon {
     size_t n_exp;
     char host_arch[32];
     int metrics_fd;
+    struct ros2ebpf_http_metrics http;
+    struct ros2ebpf_server *srv;
+    struct ros2ebpf_server_stats srv_logged;
     double last_scrape_s;
     __u64 scrapes;
     time_t started;
@@ -572,6 +580,21 @@ static int handle_rpc(void *ctx, const char *method, struct json_object *params,
     return -32601;
 }
 
+/* ---- connections ----------------------------------------------------------- */
+
+/* A connection closed for its silence, or for a newer one: said once, when the count moves. */
+static void log_connections(struct daemon *d)
+{
+    struct ros2ebpf_server_stats st;
+    ros2ebpf_server_get_stats(d->srv, &st);
+    if (st.timed_out != d->srv_logged.timed_out || st.evicted != d->srv_logged.evicted)
+        log_debug("connections: %u open, %llu accepted, %llu closed without progress, "
+                  "%llu closed for a newer one", st.connections,
+                  (unsigned long long)st.accepted, (unsigned long long)st.timed_out,
+                  (unsigned long long)st.evicted);
+    d->srv_logged = st;
+}
+
 /* ---- main ------------------------------------------------------------------ */
 
 static void usage(const char *argv0)
@@ -715,6 +738,16 @@ int main(int argc, char **argv)
     if (control_init(&d.ctl, d.cfg.control_socket, d.cfg.control_http, handle_rpc, &d))
         return 1;
 
+    d.http = (struct ros2ebpf_http_metrics){ .fn = render_metrics, .ctx = &d };
+    d.srv = ros2ebpf_server_new(NULL);
+    rc = d.srv ? control_attach(&d.ctl, d.srv) : -ENOMEM;
+    if (!rc && d.metrics_fd >= 0)
+        rc = ros2ebpf_server_add(d.srv, d.metrics_fd, ros2ebpf_http_metrics_request, &d.http, 0);
+    if (rc) {
+        log_error("cannot serve the control and metrics sockets: %s", strerror(-rc));
+        return 1;
+    }
+
     sigset_t mask;
     sigemptyset(&mask);
     sigaddset(&mask, SIGHUP);
@@ -727,13 +760,11 @@ int main(int argc, char **argv)
     timerfd_settime(tfd, 0, &its, NULL);
 
     int ep = epoll_create1(EPOLL_CLOEXEC);
-    enum { T_RB = 1, T_CTL, T_HTTPCTL, T_METRICS, T_SIG, T_TIMER };
+    enum { T_RB = 1, T_SERVER, T_SIG, T_TIMER };
     struct epoll_event ev;
 #define ADD(fd_, tag) do { if ((fd_) >= 0) { ev.events = EPOLLIN; ev.data.u32 = (tag); epoll_ctl(ep, EPOLL_CTL_ADD, (fd_), &ev); } } while (0)
     ADD(ring_buffer__epoll_fd(d.probes.rb), T_RB);
-    ADD(d.ctl.unix_fd, T_CTL);
-    ADD(d.ctl.http_fd, T_HTTPCTL);
-    ADD(d.metrics_fd, T_METRICS);
+    ADD(ros2ebpf_server_fd(d.srv), T_SERVER);
     ADD(sfd, T_SIG);
     ADD(tfd, T_TIMER);
 #undef ADD
@@ -757,14 +788,8 @@ int main(int argc, char **argv)
             case T_RB:
                 ring_buffer__consume(d.probes.rb);
                 break;
-            case T_CTL:
-                control_serve_unix(&d.ctl);
-                break;
-            case T_HTTPCTL:
-                control_serve_http(&d.ctl);
-                break;
-            case T_METRICS:
-                ros2ebpf_http_serve_one(d.metrics_fd, render_metrics, &d);
+            case T_SERVER:
+                ros2ebpf_server_poll(d.srv, 0);     /* what is ready now; never waits for a peer */
                 break;
             case T_SIG: {
                 struct signalfd_siginfo si;
@@ -787,12 +812,14 @@ int main(int argc, char **argv)
                     host_info_sync_shims(&d);       /* host_info labels follow a late discovery */
                 if (ticks % 6 == 0)                 /* every 30 s */
                     identity_gc(&d.ident);
+                log_connections(&d);
                 break;
             }
             }
         }
     }
 
+    ros2ebpf_server_free(d.srv);      /* the reply to `stop` leaves with it */
     control_close(&d.ctl);
     if (d.metrics_fd >= 0)
         close(d.metrics_fd);

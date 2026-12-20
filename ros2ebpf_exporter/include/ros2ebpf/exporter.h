@@ -15,6 +15,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 #include "ros2ebpf/maps.h"
 
 #ifdef __cplusplus
@@ -156,7 +157,56 @@ int ros2ebpf_render(const struct ros2ebpf_snapshot *s,
                     const struct ros2ebpf_export_opts *o,
                     struct ros2ebpf_buf *out);
 
-/* ---- minimal HTTP/1.1 server for GET /metrics -------------------------- */
+/* ---- connections of a single-threaded loop ------------------------------ */
+
+/* The protocol of a listener: one request of a connection. `in` holds the `len` bytes received
+ * and not yet consumed (in[len] is '\0'). Returns the number of bytes that made one request, its
+ * response appended to `out`; 0 when the request is not complete yet (called again with more);
+ * < 0 to drop the connection. `*close_after` = 1 closes the connection once the response is sent.
+ * Runs in the caller's loop: it must not wait for anything. */
+typedef ssize_t (*ros2ebpf_request_fn)(void *ctx, char *in, size_t len, struct ros2ebpf_buf *out,
+                                       int *close_after);
+
+struct ros2ebpf_server;
+
+struct ros2ebpf_server_opts {
+    int timeout_ms;         /* a request or a response without progress for this long closes its
+                             * connection; 0 = 5000 */
+    int max_connections;    /* a new connection beyond this closes the least recently active one;
+                             * 0 = 64 */
+};
+
+struct ros2ebpf_server_stats {
+    unsigned connections;   /* open now */
+    uint64_t accepted;
+    uint64_t timed_out;
+    uint64_t evicted;
+};
+
+/* Non-blocking connections for a loop with one thread: no peer holds the loop, whatever it does
+ * with its connection (#20). `opts` may be NULL. Returns NULL when out of descriptors or memory. */
+struct ros2ebpf_server *ros2ebpf_server_new(const struct ros2ebpf_server_opts *opts);
+/* Closes the connections (what is left of a response is sent as far as the socket takes it now).
+ * The listening sockets stay the caller's. */
+void ros2ebpf_server_free(struct ros2ebpf_server *s);
+
+/* Serves the listening socket `listen_fd` (non-blocking) with `fn`. `keep_idle`: a connection may
+ * stay open with no request in flight (a line protocol); otherwise it has `timeout_ms` to send
+ * its request. Returns 0 or -errno. */
+int ros2ebpf_server_add(struct ros2ebpf_server *s, int listen_fd, ros2ebpf_request_fn fn, void *ctx,
+                        int keep_idle);
+
+/* A descriptor that is readable (poll / epoll) when ros2ebpf_server_poll() has something to do. */
+int ros2ebpf_server_fd(const struct ros2ebpf_server *s);
+
+/* Handles what is ready: accepts, reads, answers, sends, closes what timed out. Waits up to
+ * `timeout_ms` for something to be ready (0: does not wait, -1: no limit), never for a peer.
+ * Returns the number of events handled or -errno (-EINTR included). */
+int ros2ebpf_server_poll(struct ros2ebpf_server *s, int timeout_ms);
+
+void ros2ebpf_server_get_stats(const struct ros2ebpf_server *s, struct ros2ebpf_server_stats *out);
+
+/* ---- minimal HTTP/1.1 responder for GET /metrics ------------------------- */
 
 typedef int (*ros2ebpf_http_render_fn)(void *ctx, struct ros2ebpf_buf *out);
 
@@ -164,10 +214,15 @@ typedef int (*ros2ebpf_http_render_fn)(void *ctx, struct ros2ebpf_buf *out);
  * Returns the listening fd (non-blocking) or -errno. */
 int ros2ebpf_http_listen(const char *addr);
 
-/* Accepts one pending connection on `listen_fd`, serves /metrics (via `fn`),
- * /healthz and /, then closes it. Call when `listen_fd` is readable.
- * Returns 0, or -errno if nothing could be accepted. */
-int ros2ebpf_http_serve_one(int listen_fd, ros2ebpf_http_render_fn fn, void *ctx);
+struct ros2ebpf_http_metrics {
+    ros2ebpf_http_render_fn fn;
+    void *ctx;
+};
+
+/* ros2ebpf_request_fn of a metrics listener; `ctx` is a struct ros2ebpf_http_metrics. Answers
+ * /metrics (through its `fn`), /healthz and /, one request per connection. */
+ssize_t ros2ebpf_http_metrics_request(void *ctx, char *in, size_t len, struct ros2ebpf_buf *out,
+                                      int *close_after);
 
 #ifdef __cplusplus
 }

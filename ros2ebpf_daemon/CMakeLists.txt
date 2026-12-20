@@ -86,6 +86,13 @@ if(BUILD_TESTING)
   ament_add_test(test_log
     COMMAND "$<TARGET_FILE:test_log>"
     GENERATE_RESULT_FOR_RETURN_CODE_ZERO)
+  # the control protocol on bytes as a connection delivers them, and a client that stays (#20)
+  add_executable(test_control test/test_control.c src/control.c src/log.c)
+  target_include_directories(test_control PRIVATE src)
+  target_link_libraries(test_control PRIVATE ros2ebpf_exporter::ros2ebpf_exporter PkgConfig::JSONC)
+  ament_add_test(test_control
+    COMMAND "$<TARGET_FILE:test_control>"
+    GENERATE_RESULT_FOR_RETURN_CODE_ZERO)
 endif()
 
 # ---- install --------------------------------------------------------------
