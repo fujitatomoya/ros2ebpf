@@ -1,20 +1,30 @@
 #!/bin/sh
-# Prints the struct offsets ros2ebpfd needs for the ROS 2 Rolling installation
-# on this machine, as the row of src/offsets.c for this architecture. CI runs
-# it against the mainline source build on every commit and fails when the row
-# in src/offsets.c differs (scripts/github_workflows.sh, check_rmw_offsets).
+# Prints the struct offsets ros2ebpfd needs for the ROS 2 installation on this
+# machine, as the row of src/offsets.c for its distribution and this
+# architecture. CI runs it for every supported distribution on every commit and
+# fails when the row in src/offsets.c differs (scripts/github_workflows.sh,
+# check_rmw_offsets): against the mainline source build for rolling, against the
+# binaries for a released distribution.
 #
-#   usage: gen.sh [/opt/ros/rolling | <colcon workspace>/install]
+#   usage: gen.sh [/opt/ros/<distro> | <colcon workspace>/install] [distro]
 #
+# The distribution is the one of the path (/opt/ros/<distro>) or the second
+# argument; rolling for anything else, as the daemon takes a source build.
 # Requires a C compiler and the rmw headers of that installation, in the
-# merged layout (/opt/ros/rolling, or a workspace built with --merge-install).
+# merged layout (/opt/ros/<distro>, or a workspace built with --merge-install).
 set -e
 ROS_ROOT=${1:-/opt/ros/rolling}
 if [ ! -d "$ROS_ROOT/include" ]; then
-  echo "usage: $0 [/opt/ros/rolling | <colcon workspace>/install]" >&2
+  echo "usage: $0 [/opt/ros/<distro> | <colcon workspace>/install] [distro]" >&2
   exit 2
 fi
-DISTRO=rolling
+DISTRO=$2
+if [ -z "$DISTRO" ]; then
+  case "$ROS_ROOT" in
+    /opt/ros/*) DISTRO=${ROS_ROOT#/opt/ros/}; DISTRO=${DISTRO%%/*} ;;
+  esac
+fi
+DISTRO=${DISTRO:-rolling}
 ARCH=$(uname -m)
 INC="-I$ROS_ROOT/include -I$ROS_ROOT/include/rmw -I$ROS_ROOT/include/rcutils -I$ROS_ROOT/include/rosidl_runtime_c -I$ROS_ROOT/include/rosidl_typesupport_interface -I$ROS_ROOT/include/rosidl_dynamic_typesupport"
 TMP=$(mktemp -d)

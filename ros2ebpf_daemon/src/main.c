@@ -709,10 +709,11 @@ int main(int argc, char **argv)
         int bad = 0;
         printf("config: %s ok\n", d.cfg.path);
         for (int i = 0; i < d.cfg.n_shims; i++) {
-            char missing[512], distro[32];
+            char missing[512], distro[32], supported[128];
             if (offsets_distro_from_path(d.cfg.shims[i].path, distro, sizeof(distro)) == 0 &&
                 !offsets_lookup(distro, d.host_arch)) {
-                printf("shim %s: FAIL (ROS 2 %s: ros2ebpf follows Rolling only)\n", d.cfg.shims[i].path, distro);
+                printf("shim %s: FAIL (ROS 2 %s is not supported; supported: %s)\n", d.cfg.shims[i].path, distro,
+                       offsets_supported(supported, sizeof(supported)));
                 bad = 1;
             } else if (offsets_check_shim(d.cfg.shims[i].path, missing, sizeof(missing))) {
                 printf("shim %s: FAIL (%s)\n", d.cfg.shims[i].path, missing);

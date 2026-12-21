@@ -28,6 +28,8 @@ from ros2ebpf.verb.doctor import in_host_pid_namespace
 from ros2ebpf.verb.doctor import pid_namespace_result
 from ros2ebpf.verb.doctor import REQUIRED_SYMBOLS
 from ros2ebpf.verb.doctor import self_metric
+from ros2ebpf.verb.doctor import shim_distro
+from ros2ebpf.verb.doctor import SUPPORTED_DISTROS
 from ros2ebpf.verb.status import StatusVerb
 
 
@@ -125,6 +127,15 @@ def test_elf_parser_on_shim():
         if os.path.exists(p):
             syms = elf_dynamic_symbols(p)
             assert all(s in syms for s in REQUIRED_SYMBOLS)
+
+
+def test_shim_distro():
+    # the same rule as offsets_distro_from_path() of the daemon
+    assert shim_distro('/opt/ros/jazzy/lib/librmw_implementation.so') == 'jazzy'
+    assert shim_distro('/proc/123/root/opt/ros/lyrical/lib/librmw_implementation.so') == 'lyrical'
+    assert shim_distro('/opt/ros/humble/lib/librmw_implementation.so') not in SUPPORTED_DISTROS
+    assert shim_distro('/ws/install/lib/librmw_implementation.so') is None      # a source build
+    assert SUPPORTED_DISTROS == ('jazzy', 'lyrical', 'rolling')
 
 
 def test_in_host_pid_namespace(tmp_path):

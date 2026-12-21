@@ -180,7 +180,7 @@ ros2_process_info{host="main",robot="amr-07",comm="talker",pid="4211",domain_id=
 | control protocol | `ros2ebpf_interfaces` | JSON-RPC schema shared by the CLI and the daemon |
 | Prometheus, Alertmanager, Grafana, Alloy | `deploy/` | upstream images, unmodified; our configuration, rules, dashboards and Kubernetes manifests |
 
-- Everything builds with `colcon` against a ROS 2 Rolling source build, in a container on Ubuntu 26.04.
+- Everything builds with `colcon`, against ROS 2 Jazzy, Lyrical or Rolling, from the one branch `rolling`.
 - x86_64 and aarch64; hosts of one robot may differ in architecture and RMW vendor.
 - Kubernetes manifests for the robot (a DaemonSet) and for the central side are in `deploy/k8s/`.
 
@@ -308,7 +308,7 @@ Dashboards are provisioned from `deploy/grafana/`, folder **ROS 2**:
 - **Actions**: a goal is timed only when it starts while the probes are attached; no view in `top` / `monitor` and no alert rule yet.
 - **Domain ID** comes from the environment only; next: `rcl_init`, for processes that set it through init options.
 - **Sinks**: Prometheus text today; OTLP push and a ROS 2 topic are what the external exporter mode is for.
-- **Platform**: Linux only, ROS 2 Rolling only; packages are not yet released to the ROS build farm.
+- **Platform**: Linux only, ROS 2 Jazzy, Lyrical and Rolling; packages are not yet released to the ROS build farm.
 - **Offsets are ABI, not API**: CI against mainline is the mitigation; a small stable hook in `rcl` or the `rmw` shim would be the fix.
 
 ---

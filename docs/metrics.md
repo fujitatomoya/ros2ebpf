@@ -247,6 +247,6 @@ increase(ros2_rmw_take_seq_lost_total{topic=~".*/_action/feedback"}[5m])
 # processes with endpoints but unknown domain (identity problem)
 ros2_process_info{domain_id="unknown"}
 
-# which offset table row (rolling/<arch>) each host uses
+# which offset table row (<distro>/<arch>) each host uses
 count by (arch, offset_table) (ros2ebpf_host_info)
 ```

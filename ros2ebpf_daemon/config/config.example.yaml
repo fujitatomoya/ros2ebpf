@@ -9,7 +9,7 @@ robot: ""                     # optional fallback label; normally the collector 
 # librmw_implementation.so files to probe. Processes started before or after
 # the daemon are covered: uprobes are keyed by inode. [restart]
 shims:
-  - path: /opt/ros/rolling/lib/librmw_implementation.so   # or <workspace>/install/lib/librmw_implementation.so of a Rolling source build
+  - path: /opt/ros/rolling/lib/librmw_implementation.so   # /opt/ros/<distro>/... (jazzy, lyrical, rolling), or <workspace>/install/lib/librmw_implementation.so of a source build
     # arch: x86_64            # default: uname -m
 # Also scan /proc/<pid>/maps every 5 s and attach to shims found inside
 # containers (reached through /proc/<pid>/root). Needs pid-namespace visibility

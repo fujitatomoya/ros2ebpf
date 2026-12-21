@@ -20,7 +20,32 @@ set(EXPORTER_INCLUDE ${ros2ebpf_exporter_INCLUDE_DIRS})
 
 # ---- BPF objects + skeletons ------------------------------------------------
 find_program(BPF_CLANG NAMES clang clang-21 clang-20 clang-19 clang-18 clang-17 clang-16 clang-15 REQUIRED)
-find_program(BPFTOOL NAMES bpftool REQUIRED)
+# bpftool: a package of its own on Ubuntu 26.04. On Ubuntu 24.04 (Jazzy) `bpftool` on PATH is the
+# wrapper of linux-tools-common, which only runs the binary built for the running kernel
+# (`uname -r`), and a container or the build farm has another kernel than its host's packages:
+# the binary of linux-tools-generic under /usr/lib/linux-tools* is the one that works anywhere.
+file(GLOB BPFTOOL_LINUX_TOOLS /usr/lib/linux-tools-*/bpftool /usr/lib/linux-tools/*/bpftool)
+set(BPFTOOL_CANDIDATES)
+find_program(BPFTOOL_ON_PATH NAMES bpftool)
+if(BPFTOOL_ON_PATH)
+  list(APPEND BPFTOOL_CANDIDATES ${BPFTOOL_ON_PATH})
+endif()
+list(SORT BPFTOOL_LINUX_TOOLS COMPARE NATURAL ORDER DESCENDING)
+list(APPEND BPFTOOL_CANDIDATES ${BPFTOOL_LINUX_TOOLS})
+if(NOT BPFTOOL)
+  foreach(candidate ${BPFTOOL_CANDIDATES})
+    execute_process(COMMAND ${candidate} version RESULT_VARIABLE rc OUTPUT_QUIET ERROR_QUIET)
+    if(rc EQUAL 0)
+      set(BPFTOOL ${candidate} CACHE FILEPATH "bpftool (gen skeleton)")
+      break()
+    endif()
+  endforeach()
+endif()
+if(NOT BPFTOOL)
+  message(FATAL_ERROR "no working bpftool: install bpftool (Ubuntu 26.04) or linux-tools-generic "
+                      "(Ubuntu 24.04), or pass -DBPFTOOL=<path>; tried: ${BPFTOOL_CANDIDATES}")
+endif()
+message(STATUS "bpftool: ${BPFTOOL}")
 
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64")
   set(BPF_ARCH x86)

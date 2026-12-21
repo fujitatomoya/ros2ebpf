@@ -17,7 +17,7 @@ ros2_rmw_action_result_total{host="main",robot="amr-07",domain_id="5",comm="fibo
 ros2_process_info{host="main",robot="amr-07",comm="talker",pid="4211",domain_id="5",rmw="rmw_fastrtps_cpp",container="",localhost_only="false"} 1
 ```
 
-- Works against ROS 2 Rolling, binaries or a source build, any RMW, any client library.
+- Works against ROS 2 Jazzy, Lyrical and Rolling, binaries or a source build, any RMW, any client library.
 - One daemon per Linux host; a robot is a set of hosts; a fleet is a set of robots.
 - Nodes in containers are covered automatically (the daemon finds their shim through `/proc`).
 - The daemon never computes a rate: counters are exported, Prometheus does the math.
@@ -90,18 +90,19 @@ Components:
 
 ## Requirements
 
-ros2ebpf follows **ROS 2 Rolling** only, which implies Ubuntu 26.04 for now.
+ros2ebpf supports ROS 2 **Jazzy** (Ubuntu 24.04), **Lyrical** and **Rolling** (Ubuntu 26.04), all from the one branch `rolling`: what the daemon reads from `rmw` is the same in each of them, and CI checks that on every commit ([development.md](docs/development.md#distributions)).
 
 | | Required | Check |
 |---|---|---|
-| Kernel | Linux ≥ 5.8 with BTF (`CONFIG_DEBUG_INFO_BTF`); the Ubuntu 26.04 stock kernel qualifies | `ls /sys/kernel/btf/vmlinux` |
+| Kernel | Linux ≥ 5.8 with BTF (`CONFIG_DEBUG_INFO_BTF`); the stock kernels of Ubuntu 24.04 and 26.04 qualify | `ls /sys/kernel/btf/vmlinux` |
 | bpffs | mounted at `/sys/fs/bpf` (systemd does this) | `mount \| grep bpf` |
 | Container runtime | Docker (or Podman) that can run a privileged container in the host pid namespace | `docker run --rm --privileged --pid host ubuntu:26.04 true` |
 | Arch | x86_64 or aarch64 | |
 
 `ros2ebpfd` needs root, or `CAP_BPF CAP_PERFMON CAP_SYS_PTRACE` (+`CAP_SYS_RESOURCE`); the containers below run privileged, and the daemon is root inside them.
 ROS 2 lives inside the containers: the Rolling source build of the demo below (the ROS 2 application and ros2ebpf in one container, or in sibling containers in the host pid namespace, which is also what the Kubernetes DaemonSet does).
-Nothing from ROS is installed on the host, and a shim of any other distro is refused by the daemon.
+The daemon probes the binaries of a supported distribution under `/opt/ros/<distro>/` the same way, on the host or in containers, several distributions at once.
+Nothing from ROS is installed on the host for the demo, and a shim of a distribution without a row in the offset table (Humble, for one) is refused by the daemon.
 `ros2 ebpf doctor` prints all of this for the host it runs on.
 
 ## Demo: talker, listener and a service
