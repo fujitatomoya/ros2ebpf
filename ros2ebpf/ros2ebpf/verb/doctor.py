@@ -43,8 +43,16 @@ REQUIRED_SYMBOLS = (
     'rmw_destroy_subscription', 'rmw_destroy_client', 'rmw_destroy_service',
     'rmw_get_implementation_identifier',
 )
+# the distros with a row in the daemon's offset table (ros2ebpf_daemon/src/offsets.c)
+SUPPORTED_DISTROS = ('jazzy', 'lyrical', 'rolling')
 CAP_SYS_ADMIN, CAP_SYS_PTRACE, CAP_PERFMON, CAP_BPF = 21, 19, 38, 39
 PROC_PID_INIT_INO = 0xEFFFFFFC  # include/linux/proc_ns.h: inode of the initial pid namespace
+
+
+def shim_distro(path):
+    """Return the <distro> of /opt/ros/<distro>/..., None for a source build (as the daemon does)."""
+    m = re.search(r'/opt/ros/([^/]+)/', path)
+    return m.group(1) if m else None
 
 
 def elf_dynamic_symbols(path):
@@ -184,9 +192,10 @@ class DoctorVerb(VerbExtension):
         else:
             rep('WARN', f'config {args.config}', 'not found (daemon uses defaults + shim discovery)')
         if not shims:
-            # Rolling only: the binaries under /opt/ros/rolling, or the source build whose
-            # install/ is sourced in this shell (every prefix of AMENT_PREFIX_PATH)
-            prefixes = ['/opt/ros/rolling'] + os.environ.get('AMENT_PREFIX_PATH', '').split(os.pathsep)
+            # the binaries of a supported distro under /opt/ros/<distro>, or the source build
+            # whose install/ is sourced in this shell (every prefix of AMENT_PREFIX_PATH)
+            prefixes = [f'/opt/ros/{d}' for d in SUPPORTED_DISTROS]
+            prefixes += os.environ.get('AMENT_PREFIX_PATH', '').split(os.pathsep)
             for prefix in prefixes:
                 p = os.path.join(prefix, 'lib', 'librmw_implementation.so')
                 if prefix and os.path.exists(p) and p not in shims:
@@ -196,6 +205,11 @@ class DoctorVerb(VerbExtension):
         for p in shims:
             if not os.path.exists(p):
                 rep('FAIL', f'shim {p}', 'not found')
+                continue
+            distro = shim_distro(p)
+            if distro and distro not in SUPPORTED_DISTROS:
+                rep('FAIL', f'shim {p}',
+                    f'ROS 2 {distro} is not supported (supported: {", ".join(SUPPORTED_DISTROS)})')
                 continue
             try:
                 syms = elf_dynamic_symbols(p)

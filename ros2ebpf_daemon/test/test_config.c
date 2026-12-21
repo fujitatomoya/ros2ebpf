@@ -119,18 +119,27 @@ int main(int argc, char **argv)
     CHECK(config_runtime_immutable_changed(&c, &c2) == 1);
     CHECK(config_runtime_immutable_changed(&c, &c) == 0);
 
-    /* offsets: Rolling only, x86_64 and aarch64 */
-    const struct offset_entry *e = offsets_lookup("rolling", "x86_64");
-    CHECK(e && e->name_off == 16 && e->msginfo_pubseq == 16 && e->svcinfo_reqid == 16 && e->reqid_seq == 16);
-    e = offsets_lookup("rolling", "aarch64");
-    CHECK(e && e->name_off == 16 && e->msginfo_pubseq == 16 && e->svcinfo_reqid == 16 && e->reqid_seq == 16);
+    /* offsets: a row per supported distro, on x86_64 and aarch64 */
+    static const char *const distros[] = { "jazzy", "lyrical", "rolling" }, *const archs[] = { "x86_64", "aarch64" };
+    const struct offset_entry *e;
+    for (size_t i = 0; i < sizeof(distros) / sizeof(distros[0]); i++)
+        for (size_t j = 0; j < sizeof(archs) / sizeof(archs[0]); j++) {
+            e = offsets_lookup(distros[i], archs[j]);
+            CHECK(e && e->name_off == 16 && e->msginfo_pubseq == 16 && e->svcinfo_reqid == 16 && e->reqid_seq == 16);
+        }
+    char supported[64];
+    CHECK(!strcmp(offsets_supported(supported, sizeof(supported)), "jazzy, lyrical, rolling"));
+    CHECK(!strcmp(offsets_supported(supported, 8), "jazzy, "));        /* truncated, terminated */
+    e = offsets_host_default();
+    CHECK(e && !strcmp(e->distro, OFFSETS_DEFAULT_DISTRO));
     CHECK(offsets_lookup("humble", "x86_64") == NULL);
     CHECK(offsets_lookup("rolling", "riscv64") == NULL);
     CHECK(offsets_lookup("", "x86_64") == NULL);
     char d[32];
     CHECK(offsets_distro_from_path("/proc/123/root/opt/ros/rolling/lib/librmw_implementation.so", d, sizeof(d)) == 0 && !strcmp(d, "rolling"));
+    CHECK(offsets_distro_from_path("/proc/123/root/opt/ros/jazzy/lib/librmw_implementation.so", d, sizeof(d)) == 0 && !strcmp(d, "jazzy"));
     CHECK(offsets_distro_from_path("/opt/ros/humble/lib/librmw_implementation.so", d, sizeof(d)) == 0 && !strcmp(d, "humble"));
-    /* a source build: not under /opt/ros, taken for Rolling by the daemon */
+    /* a source build: not under /opt/ros, taken for OFFSETS_DEFAULT_DISTRO by the daemon */
     CHECK(offsets_distro_from_path("/ws/install/lib/librmw_implementation.so", d, sizeof(d)) != 0);
     CHECK(offsets_distro_from_path("/usr/lib/librmw_implementation.so", d, sizeof(d)) != 0);
     char missing[256];

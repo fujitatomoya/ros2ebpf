@@ -9,10 +9,11 @@
 # Runs on the host, not in the development container: it needs docker, and binfmt/qemu for
 # a foreign architecture (`docker run --privileged --rm tonistiigi/binfmt --install arm64`).
 #
-# A local tool, not a CI job: the rows of src/offsets.c follow mainline, and CI checks them
-# against the mainline source build (scripts/github_workflows.sh, on an x86_64 and on an aarch64
-# runner). The released binaries are one sync behind mainline, so after a layout change in
-# mainline this script reports a mismatch until the next sync.
+# A local tool, not a CI job: CI checks every row on a runner of its architecture
+# (scripts/github_workflows.sh), the rows of a released distribution against its binaries as
+# here, the rolling rows against the mainline source build. The released rolling binaries are
+# one sync behind mainline, so after a layout change in mainline this script reports a mismatch
+# for rolling until the next sync.
 #
 # This checks the struct offsets only: the BPF programs are not loaded (qemu-user has no BPF).
 set -e

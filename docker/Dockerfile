@@ -1,7 +1,8 @@
 # ros2ebpfd image for the Kubernetes DaemonSet (deploy/k8s/robot): daemon + exporter + ros2ebpf-ctl, no ROS inside.
 # Build from the repository root:  docker build -f docker/Dockerfile -t ros2ebpfd .
 # The build stage needs ament_cmake + colcon (ros:rolling-ros-base, Ubuntu 26.04); the runtime stage is plain Ubuntu 26.04.
-# ros2ebpf follows ROS 2 Rolling only (#15): no other distro is a valid base. Everything else
+# Nothing of ROS is in the image, so the one image serves every supported distribution (#24): the daemon
+# probes the shims of Jazzy, Lyrical and Rolling processes on the host and in other containers. Everything else
 # (building, the tutorial, CI) happens in the development container of README section 4.
 FROM ros:rolling-ros-base AS build
 ENV DEBIAN_FRONTEND=noninteractive

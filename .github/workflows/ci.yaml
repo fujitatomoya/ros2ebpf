@@ -1,6 +1,8 @@
-# ros2ebpf follows ROS 2 rolling only (fujitatomoya/ros2ebpf#8, #15): every job builds and tests
-# against rolling, on Ubuntu 26.04 containers. A distro branch and its workflow are created when
-# the next ROS release is branched.
+# One branch, rolling, serves every supported ROS 2 distribution (fujitatomoya/ros2ebpf#24): what the
+# daemon reads from rmw is a row per distribution in ros2ebpf_daemon/src/offsets.c, and every job runs
+# the same script, scripts/github_workflows.sh, against one distribution. rolling is built from
+# mainline source on Ubuntu 26.04; a released distribution is tested on its binaries, in the official
+# image of its platform (Jazzy: Ubuntu 24.04, Lyrical: Ubuntu 26.04).
 name: ci
 on:
   push:
@@ -42,6 +44,36 @@ jobs:
       - name: Check out repository code
         uses: actions/checkout@v7
       - name: Build and test with ROS rolling on aarch64
+        shell: bash
+        run: |
+          ./scripts/github_workflows.sh
+
+  released:
+    # The same script against the binaries of a released distribution, on x86_64 and on aarch64:
+    # the ros2ebpf packages build with the toolchain of its platform, its rows of the offset table
+    # match its rmw headers, the uprobes attach to /opt/ros/<distro>/lib/librmw_implementation.so,
+    # and the end-to-end test runs its demo nodes. No source build of ROS: a few minutes.
+    name: ${{ matrix.distro }} binaries on ${{ matrix.arch }} (colcon build + test, offsets vs its rmw, daemon + CLI + end-to-end)
+    strategy:
+      fail-fast: false
+      matrix:
+        distro: [jazzy, lyrical]
+        arch: [x86_64, aarch64]
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: ros:${{ matrix.distro }}-ros-base
+      options: --privileged --pid=host
+    env:
+      ROS2EBPF_CI_DISTRO: ${{ matrix.distro }}
+    steps:
+      - name: Check out repository code
+        uses: actions/checkout@v7
+      - name: Build and test with the ROS ${{ matrix.distro }} binaries
         shell: bash
         run: |
           ./scripts/github_workflows.sh

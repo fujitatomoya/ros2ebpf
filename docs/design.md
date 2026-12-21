@@ -9,6 +9,7 @@ Design note, rev. 4 — 2026-11-04.
 - rev. 5 (2026-11-14): ROS 2 Rolling only (#15): one offset table row per architecture, checked against mainline in CI; a shim of another distro is refused; everything builds and runs in containers on Ubuntu 26.04.
 - rev. 6 (2026-12-08): ROS 2 actions (#17, §4.5): the services and topics of an action are recognised by name and exported by action, with goals accepted and rejected, results by status and the time from goal to result.
 - rev. 7 (2026-12-21): topic statistics on a ROS topic (#31, §5.1): opt-in, `statistics_msgs/msg/MetricsMessage` on `/statistics`, published by a node of the CLI package from the daemon's counters.
+- rev. 8 (2026-12-21): ROS 2 Jazzy, Lyrical and Rolling from the one branch (#24), which replaces "Rolling only" of rev. 5: an offset table row per distribution and architecture, each checked in CI against the rmw of its distribution; one daemon probes the shims of several distributions.
 
 ## 1. Motivation
 
@@ -121,7 +122,7 @@ ros2ebpf/
 ├── ros2ebpf_daemon/           # ros2ebpfd (C, libbpf, CMake; no ROS dependency)
 │   ├── bpf/                   # BPF C programs: rmw_probes.bpf.c, udp_drops.bpf.c, vmlinux_min.h
 │   ├── src/                   # loader (probes.c), identity, control socket, config, offsets, main, ros2ebpf-ctl
-│   ├── offsets/               # struct offset table tooling (gen.sh): rolling/<arch> rows
+│   ├── offsets/               # struct offset table tooling (gen.sh): <distro>/<arch> rows
 │   └── config/                # config.example.yaml, expectations.example.yaml
 ├── ros2ebpf_exporter/         # map reader + Prometheus exposition (C library + ros2ebpf-exporter binary)
 │   └── include/ros2ebpf/maps.h   # THE map contract shared by BPF, daemon and exporter
@@ -132,7 +133,7 @@ ros2ebpf/
 │   ├── prometheus/            # rules/ros2.yaml, alertmanager.yml, prometheus.yml (central), prometheus-local.yml (one host)
 │   └── grafana/               # provisioning + dashboards: fleet, robot, host, daemon health
 ├── docker/                    # Dockerfile: the ros2ebpfd image of the Kubernetes DaemonSet
-├── scripts/github_workflows.sh  # CI: rolling source build, tests, end-to-end
+├── scripts/github_workflows.sh  # CI, per distribution: build, tests, end-to-end
 └── docs/
 ```
 
@@ -403,7 +404,7 @@ See `docs/metrics.md` for the full reference with PromQL examples.
 host: ""                      # empty = kernel hostname
 robot: ""                     # optional fallback; normally set by the collector's external label
 shims:
-  - path: /opt/ros/rolling/lib/librmw_implementation.so   # or the one of a Rolling source build
+  - path: /opt/ros/rolling/lib/librmw_implementation.so   # /opt/ros/<distro>/..., or the one of a source build
 discover_shims: true          # also find shims used by containers through /proc/<pid>/maps
 identity:
   read_environ: true          # needs CAP_SYS_PTRACE; otherwise domain_id="unknown"
@@ -511,7 +512,7 @@ The full procedures, including the multi-host robot setup, are in `README.md` an
 
 - Linux ≥ 5.8 (`CAP_BPF`, ring buffer), BTF available (`/sys/kernel/btf/vmlinux`) for CO-RE and `tp_btf` tracepoints; the `ros2 ebpf doctor` verb checks this.
 - bpffs mounted at `/sys/fs/bpf`.
-- ROS 2 Rolling, binaries (`/opt/ros/rolling`) or a source build; the offset table row for the architecture is checked against mainline `rmw` in CI (`ros2ebpf_daemon/offsets/gen.sh`), and a shim of any other distro is refused.
+- ROS 2 Jazzy, Lyrical or Rolling, binaries (`/opt/ros/<distro>`) or a source build; the offset table row of each distribution and architecture is checked against its `rmw` in CI (`ros2ebpf_daemon/offsets/gen.sh`), and a shim of a distribution without a row is refused.
 - Capabilities for `ros2ebpfd`: `CAP_BPF`, `CAP_PERFMON`, `CAP_SYS_PTRACE` (identity), and `CAP_SYS_RESOURCE` if the map memlock limit is raised.
   Running as root is the simple alternative; never as a ROS user.
 
@@ -522,7 +523,7 @@ Probing costs a little on every `rmw_*` call (§10), and the use cases are inves
 So the daemon is started and stopped by request, the way `ros2 daemon` is:
 
 ```
-sudo apt install ros-rolling-ros2ebpf-daemon                     # build farm package once released; or a colcon build
+sudo apt install ros-<distro>-ros2ebpf-daemon                    # build farm package once released; or a colcon build
 ros2 ebpf doctor                                                  # kernel, bpffs, shim, offsets
 sudo editor /etc/ros2ebpf/config.yaml                             # robot name, shims, probes
 ros2 ebpf start                                                   # detached, via sudo -n; log in ~/.ros/log/ros2ebpfd.log and in the journal
@@ -542,7 +543,7 @@ Pinned maps survive stop/start, so counters do not reset.
 
 ### 9.4 Verifying an installation
 
-1. `ros2 ebpf status` on each host: all configured probe families attached, offset table `rolling/<arch>`, exporter mode `inprocess`, identity shows the expected `robot`.
+1. `ros2 ebpf status` on each host: all configured probe families attached, offset table `<distro>/<arch>`, exporter mode `inprocess`, identity shows the expected `robot`.
 2. `curl host:9477/metrics`: `ros2ebpf_host_info` present with correct `machine_id`; `ros2_process_info` lists the running nodes with non-`unknown` `domain_id`.
 3. Central Prometheus: `up{job="ros2ebpf"}` is 1 for every host of every robot; the `Ros2ebpfProbesMissing` and `Ros2ebpfHostDown` alerts are inactive.
 4. Grafana "ROS 2 fleet" dashboard shows publish rates per `(robot, host, topic)`; stop one talker and watch `Ros2TopicRateLow` fire for that robot within ~90 s.

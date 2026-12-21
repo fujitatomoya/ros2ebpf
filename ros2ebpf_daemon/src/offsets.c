@@ -1,17 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 /*
- * Struct offsets of the rmw handles. ros2ebpf follows ROS 2 Rolling only
- * (fujitatomoya/ros2ebpf#15): the table has one row per supported
- * architecture, and CI regenerates the values from the rmw headers of mainline
- * on every commit (check_rmw_offsets in scripts/github_workflows.sh) so a
- * layout change on mainline fails the build until the row is updated. The
- * public rmw handles start with { implementation_identifier, data, <name> },
- * rmw_message_info_t carries publication_sequence_number at offset 16, and
- * rmw_service_info_t has its rmw_request_id_t (writer_guid[16], then
- * sequence_number) after two timestamps, on both LP64 targets, hence the
- * identical values. The row in use is exported
- * per host as ros2ebpf_host_info{offset_table="rolling/<arch>"}.
- * ros2ebpf_daemon/offsets/gen.sh prints the row for a given Rolling install.
+ * Struct offsets of the rmw handles, one row per supported ROS 2 distribution
+ * and architecture (fujitatomoya/ros2ebpf#24). One branch serves every
+ * distribution: what differs between them, if anything ever does, is a row of
+ * this table and not the code. The public rmw handles start with
+ * { implementation_identifier, data, <name> }, rmw_message_info_t carries
+ * publication_sequence_number at offset 16, and rmw_service_info_t has its
+ * rmw_request_id_t (writer_guid[16], then sequence_number) after two
+ * timestamps, on both LP64 targets and in every distribution since Humble,
+ * hence the identical values.
+ * CI checks every row on every commit (check_rmw_offsets in
+ * scripts/github_workflows.sh): the rolling rows against the rmw headers of
+ * mainline head, the rows of a released distribution against its binaries, so
+ * a layout change fails the build until the row is updated. The row in use is
+ * exported per host as ros2ebpf_host_info{offset_table="<distro>/<arch>"}.
+ * ros2ebpf_daemon/offsets/gen.sh prints the row for a given installation.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -25,6 +28,10 @@
 #include "offsets.h"
 
 static const struct offset_entry table[] = {
+    { "jazzy",   "x86_64",  16, 16, 16, 16 },
+    { "jazzy",   "aarch64", 16, 16, 16, 16 },
+    { "lyrical", "x86_64",  16, 16, 16, 16 },
+    { "lyrical", "aarch64", 16, 16, 16, 16 },
     { "rolling", "x86_64",  16, 16, 16, 16 },
     { "rolling", "aarch64", 16, 16, 16, 16 },
 };
@@ -42,8 +49,20 @@ const struct offset_entry *offsets_lookup(const char *distro, const char *arch)
 const struct offset_entry *offsets_host_default(void)
 {
     struct utsname u;
-    const struct offset_entry *e = uname(&u) == 0 ? offsets_lookup("rolling", u.machine) : NULL;
+    const struct offset_entry *e = uname(&u) == 0 ? offsets_lookup(OFFSETS_DEFAULT_DISTRO, u.machine) : NULL;
     return e ? e : &table[0];
+}
+
+const char *offsets_supported(char *out, size_t n)
+{
+    size_t len = 0;
+    out[0] = '\0';
+    for (size_t i = 0; i < sizeof(table) / sizeof(table[0]) && len < n; i++) {
+        if (i && !strcmp(table[i].distro, table[i - 1].distro))
+            continue;                        /* rows of one distro are adjacent */
+        len += (size_t)snprintf(out + len, n - len, "%s%s", len ? ", " : "", table[i].distro);
+    }
+    return out;
 }
 
 int offsets_distro_from_path(const char *path, char *out, size_t n)

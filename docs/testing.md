@@ -20,8 +20,9 @@ The whole CI script, including the end-to-end test below, runs locally in the de
 
 ## 2. End-to-end (CI, every commit)
 
-`end_to_end` in `scripts/github_workflows.sh`, in the `rolling` job of `.github/workflows/ci.yaml` (privileged `tomoyafujita/ros2dev:rolling` container in the host pid namespace, so the BPF programs load on the runner kernel and the daemon can resolve the pids they report).
-Everything is built from mainline source first (section 1).
+`end_to_end` in `scripts/github_workflows.sh`, in every job of `.github/workflows/ci.yaml` that runs the script: once per supported distribution (privileged container in the host pid namespace, so the BPF programs load on the runner kernel and the daemon can resolve the pids they report).
+For Rolling everything is built from mainline source first (section 1), in `tomoyafujita/ros2dev:rolling`; for Jazzy and Lyrical the shim and the demo nodes are the released binaries under `/opt/ros/<distro>`, in `ros:<distro>-ros-base`.
+The scenario and the assertions are the same; "mainline" below reads "the distribution's" there, and the offset table is `<distro>/<arch>`.
 
 Scenario: the daemon with a static shim on the mainline-built `librmw_implementation.so` (`offset table rolling/<arch>`); the mainline `demo_nodes_cpp` `talker`, `listener`, `add_two_ints_server` and a client every second in domain 5, in the same container; the mainline `action_tutorials_cpp` `fibonacci_action_server` (rclcpp, the C++ message structs) and an rclpy client (the C ones) that sends a goal of order 3, one the server rejects (order 50), then a goal every few seconds.
 Assertions on `ros2ebpf-ctl metrics`:
@@ -66,7 +67,7 @@ Where `/run/systemd/journal` is the one of the host (the development container o
 - daemon in the container's namespace, talker and listener in a child namespace (a container seen from its host): both counted, `ros2_process_info` has the daemon's number of the pid, and the exit is swept;
 - daemon in a nested namespace (a WSL2 distro, a kind node): a talker in the same namespace and one in a child of it are counted, one outside is not, and no pid stays unresolved.
 
-Last verified run (kernel 7.0 host, ros2dev:rolling container, mainline source), `end_to_end`, `journal_sink`, `topic_statistics` and `pid_namespaces`:
+Last verified run (kernel 7.0 host, ros2dev:rolling container, mainline source), `end_to_end`, `journal_sink`, `topic_statistics` and `pid_namespaces`; the same checks pass on the Jazzy binaries (Ubuntu 24.04, clang 18, libbpf 1.3) and on the Lyrical binaries, with `offset table jazzy/x86_64` and `lyrical/x86_64`:
 
 ```
 PASS talker publishes /chatter in domain 5
@@ -164,10 +165,10 @@ Prerequisites: two or more hosts on one LAN, `ros2ebpfd` on each (package or con
 
 | # | Step | Expected |
 |---|---|---|
-| 1 | `ros2ebpf-ctl status -q` on every host | exit 0; `ros2ebpf_host_info` with distinct `host`, correct `arch`/`offset_table` (`rolling/<arch>`) |
+| 1 | `ros2ebpf-ctl status -q` on every host | exit 0; `ros2ebpf_host_info` with distinct `host`, correct `arch`/`offset_table` (`<distro>/<arch>`) |
 | 2 | collector scraping all hosts | `up{job="ros2ebpf"}` = 1 per host in central, `robot` label set |
 | 3 | talker on host A, listener on host B, same domain | `rate(ros2_rmw_publish_total{host="A"}[1m])` ≈ `rate(ros2_rmw_take_total{host="B"}[1m])` |
-| 4 | mixed arch (an aarch64 host next to x86_64 ones) | step 3 holds; `offset_table` is `rolling/aarch64` there; `ros2ebpf_name_read_failures_total` stays 0 |
+| 4 | mixed arch (an aarch64 host next to x86_64 ones) | step 3 holds; `offset_table` is `<distro>/aarch64` there; `ros2ebpf_name_read_failures_total` stays 0 |
 | 5 | a node in a container on host B | `ros2_process_info{host="B",container!=""}`; counted like any other |
 | 6 | `ros2 ebpf status --robot <name>` from the operator machine (fleet.yaml, ssh) | one healthy row per host |
 | 7 | expectations with `takers`; stop the listener on B | `Ros2CrossHostLoss` fires within ~3 min; resolves after restart |

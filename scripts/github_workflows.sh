@@ -3,21 +3,32 @@
 #####################################################################
 # ros2ebpf: ROS 2 endpoint statistics via eBPF.
 #
-# This script builds and tests ros2ebpf against a ROS 2 Rolling *source*
-# build inside the ros2dev container image, see
-# https://github.com/fujitatomoya/ros2_devenv_builder
+# This script builds and tests ros2ebpf against one ROS 2 distribution,
+# ROS2EBPF_CI_DISTRO (default: rolling). One branch serves every supported
+# distribution (fujitatomoya/ros2ebpf#24): the daemon probes
+# librmw_implementation.so through struct offsets of rmw, a row per
+# distribution in ros2ebpf_daemon/src/offsets.c, and the CLI is a ros2cli
+# plugin.
 #
-# ros2ebpf follows rolling only (fujitatomoya/ros2ebpf#8, #15): the daemon
-# probes librmw_implementation.so through struct offsets of rmw, and the
-# CLI is a ros2cli plugin. Mainline head of rmw, rmw_implementation,
-# ros2cli, statistics_msgs, demo_nodes_cpp and action_tutorials_cpp (with
-# everything they need) is built from source here; then the offset table in ros2ebpf_daemon/src/offsets.c is
-# checked against the mainline rmw headers, the daemon attaches its
-# uprobes to the mainline-built librmw_implementation.so, `ros2 ebpf
-# start` / `stop` on the mainline ros2cli drive its lifecycle, and the
-# end-to-end test runs the mainline demo nodes under the daemon and
-# asserts on the metrics. Then the daemon log is checked on stderr and in
-# the journal, the opt-in topic statistics are read from /statistics, and
+# rolling: a *source* build of mainline head inside the ros2dev container
+# image, see https://github.com/fujitatomoya/ros2_devenv_builder. rmw,
+# rmw_implementation, ros2cli, statistics_msgs, demo_nodes_cpp and
+# action_tutorials_cpp (with everything they need) are built from source
+# here.
+#
+# A released distribution (jazzy, lyrical): its *binaries*, in the official
+# ros:<distro>-ros-base image, which is what the packages of that
+# distribution are built and run against. Nothing of ROS is built: the
+# dependencies of the ros2ebpf packages are installed with rosdep and the
+# demo nodes with apt.
+#
+# Then, the same for both: the ros2ebpf packages are built and tested, the
+# offset table row of the distribution is checked against its rmw headers,
+# the daemon attaches its uprobes to its librmw_implementation.so,
+# `ros2 ebpf start` / `stop` on its ros2cli drive the daemon's lifecycle, and
+# the end-to-end test runs its demo nodes under the daemon and asserts on the
+# metrics. Then the daemon log is checked on stderr and in the journal, the
+# opt-in topic statistics are read from /statistics, and
 # the last step runs nodes in other pid namespaces than the daemon's.
 #
 # To avoid updating and modifying the files under `.github/workflows`,
@@ -28,6 +39,13 @@
 #
 #   docker run --rm --privileged --pid host -v "$PWD":/src:ro -w /src \
 #     tomoyafujita/ros2dev:rolling ./scripts/github_workflows.sh
+#
+#   docker run --rm --privileged --pid host -v "$PWD":/src:ro -w /src -e ROS2EBPF_CI_DISTRO=jazzy \
+#     --entrypoint "" ros:jazzy-ros-base ./scripts/github_workflows.sh
+#
+# Uprobes belong to a file, not to a container: on a machine where other containers of the same
+# ros:<distro> image run ROS processes, those share the librmw_implementation.so of the image
+# layer and are probed and counted too. A GitHub runner has none.
 #
 # The ros2dev image is amd64 only. On aarch64 (the arm64 CI job, on an arm64 runner) the script
 # runs in the official ros:<distro>-ros-base image instead, with ROS2EBPF_CI_ROSDEP=1 to install
@@ -65,13 +83,24 @@ function install_prerequisites () {
     trap exit_trap ERR
     echo "[${FUNCNAME[0]}]: update and install dependent packages."
     apt update && apt upgrade -y
+    # bpftool is a package of its own on Ubuntu 26.04. On Ubuntu 24.04 (Jazzy) it is a virtual
+    # package: linux-tools-generic has the binary, and `bpftool` on PATH is a wrapper that only
+    # runs the one built for the running kernel, which a container does not have.
+    local bpftool_pkg=bpftool
+    apt-cache show bpftool 2>/dev/null | grep -q '^Package: bpftool$' || bpftool_pkg=linux-tools-generic
     # the ros2dev image has every ROS build dependency; the BPF toolchain is ours.
     # python3-colorama: ros2cli mainline dependency newer than the image's rosdep run.
-    apt install -y git clang llvm libbpf-dev bpftool libelf-dev zlib1g-dev \
+    apt install -y git clang llvm libbpf-dev ${bpftool_pkg} libelf-dev zlib1g-dev \
         libyaml-dev libjson-c-dev pkg-config python3-pytest python3-flake8 python3-yaml \
         python3-colorama
     clang --version | head -1
-    bpftool version
+    local candidate
+    for candidate in bpftool /usr/lib/linux-tools/*/bpftool /usr/lib/linux-tools-*/bpftool; do
+        if ${candidate} version > /dev/null 2>&1; then BPFTOOL=${candidate}; break; fi
+    done
+    [ -n "${BPFTOOL:-}" ] || { echo "no working bpftool (package ${bpftool_pkg})"; exit 1; }
+    export BPFTOOL
+    ${BPFTOOL} version
     cd $there
 }
 
@@ -80,6 +109,12 @@ function setup_colcon_env () {
     echo "[${FUNCNAME[0]}]: set up colcon build environment."
     mkdir -p ${COLCON_WORKSPACE}/src
     cd ${COLCON_WORKSPACE}
+    # move ros2ebpf directory to colcon workspace (without a previous local build)
+    rm -rf ${COLCON_WORKSPACE}/src/ros2ebpf
+    cp -rf $there ${COLCON_WORKSPACE}/src/ros2ebpf
+    rm -rf ${COLCON_WORKSPACE}/src/ros2ebpf/{build,install,log}
+    # a released distribution: its binaries, nothing of ROS to import
+    [ "${ROS2EBPF_CI_ROS}" = source ] || return 0
     # mainline source; rmw, rmw_implementation, ros2cli, demo_nodes_cpp and action_tutorials_cpp with their
     # dependencies are built below
     vcs import --shallow --input https://raw.githubusercontent.com/ros2/ros2/${ROS_DISTRO}/ros2.repos src
@@ -92,28 +127,37 @@ function setup_colcon_env () {
         [ -d "src/${skip}" ] && touch "src/${skip}/COLCON_IGNORE"
     done
     df -h /tmp | tail -1
-    # move ros2ebpf directory to colcon workspace (without a previous local build)
-    rm -rf ${COLCON_WORKSPACE}/src/ros2ebpf
-    cp -rf $there ${COLCON_WORKSPACE}/src/ros2ebpf
-    rm -rf ${COLCON_WORKSPACE}/src/ros2ebpf/{build,install,log}
 }
 
 function install_build_dependencies () {
-    # Only with ROS2EBPF_CI_ROSDEP=1: the ros2dev image has every build dependency of the distro
-    # already, but it is amd64 only. The arm64 job runs in ros:<distro>-ros-base instead (vcs,
-    # colcon, rosdep, compilers), so the system dependencies of the packages built here (mainline
-    # up to rmw, ros2cli, demo_nodes_cpp and action_tutorials_cpp, plus ros2ebpf) are installed with rosdep.
+    # A released distribution: the dependencies of the ros2ebpf packages with rosdep, from the
+    # binaries of the distribution (this is also the check of the keys in their package.xml), and
+    # the nodes of the end-to-end test with apt.
+    # The source build, only with ROS2EBPF_CI_ROSDEP=1: the ros2dev image has every build
+    # dependency of the distro already, but it is amd64 only. The arm64 job runs in
+    # ros:<distro>-ros-base instead (vcs, colcon, rosdep, compilers), so the system dependencies of
+    # the packages built here (mainline up to rmw, ros2cli, demo_nodes_cpp and
+    # action_tutorials_cpp, plus ros2ebpf) are installed with rosdep.
     trap exit_trap ERR
-    [ "${ROS2EBPF_CI_ROSDEP:-0}" = 1 ] || return 0
+    [ "${ROS2EBPF_CI_ROS}" = binary ] || [ "${ROS2EBPF_CI_ROSDEP:-0}" = 1 ] || return 0
     echo "[${FUNCNAME[0]}]: install the build dependencies with rosdep."
     cd ${COLCON_WORKSPACE}
     rosdep update --rosdistro ${ROS_DISTRO}
+    # libbpf-dev and bpftool have no rosdep key yet, install_prerequisites installed them.
+    if [ "${ROS2EBPF_CI_ROS}" = binary ]; then
+        rosdep install -y --rosdistro ${ROS_DISTRO} --ignore-src --from-paths src/ros2ebpf \
+            --skip-keys "libbpf-dev bpftool"
+        local pkg=ros-${ROS_DISTRO}
+        apt install -y ${pkg}-rmw-implementation ${pkg}-rclpy ${pkg}-demo-nodes-cpp \
+            ${pkg}-action-tutorials-cpp ${pkg}-example-interfaces
+        cd $there
+        return 0
+    fi
     local paths
     paths=$(colcon list --paths-only --packages-up-to rmw ros2cli statistics_msgs demo_nodes_cpp action_tutorials_cpp ${ROS2EBPF_PACKAGES})
     # Skipped keys: the packages under COLCON_IGNORE (setup_colcon_env), which rosdep would
     # otherwise install as binaries (rmw_connextdds pulls RTI Connext, whose license prompt stops
-    # apt), and their vendored middlewares; libbpf-dev and bpftool have no rosdep key yet,
-    # install_prerequisites installed them.
+    # apt), and their vendored middlewares.
     local skip
     skip="libbpf-dev bpftool $(find src -name COLCON_IGNORE -printf '%h\n' | while read -r d; do
         find "$d" -name package.xml -exec sed -n 's|.*<name>\(.*\)</name>.*|\1|p' {} \; ; done | tr '\n' ' ')"
@@ -125,8 +169,17 @@ function install_build_dependencies () {
 
 function build_colcon_package () {
     trap exit_trap ERR
-    echo "[${FUNCNAME[0]}]: build rmw, rmw_implementation, ros2cli, statistics_msgs, demo_nodes_cpp, action_tutorials_cpp (mainline) and the ros2ebpf packages."
+    echo "[${FUNCNAME[0]}]: build the ros2ebpf packages on ROS 2 ${ROS_DISTRO} (${ROS2EBPF_CI_ROS})."
     cd ${COLCON_WORKSPACE}
+    if [ "${ROS2EBPF_CI_ROS}" = binary ]; then
+        # shellcheck disable=SC1090  # the underlay of the distribution
+        source ${ROS_PREFIX}/setup.bash
+        colcon build --merge-install --event-handlers console_cohesion+ \
+            --packages-select ${ROS2EBPF_PACKAGES} \
+            --cmake-args -DCMAKE_BUILD_TYPE=Debug
+        ./install/bin/ros2ebpfd --version
+        return 0
+    fi
     # Mainline first: ros2cli pulls rclpy, rcl and rmw_implementation (with Fast DDS),
     # demo_nodes_cpp adds rclcpp, action_tutorials_cpp adds rclcpp_action and the Fibonacci action
     # server, statistics_msgs is the message of the topic statistics node of ros2ebpf.
@@ -160,7 +213,7 @@ function test_colcon_package () {
 
 function check_rmw_offsets () {
     trap exit_trap ERR
-    echo "[${FUNCNAME[0]}]: compare src/offsets.c with the rmw headers of mainline head."
+    echo "[${FUNCNAME[0]}]: compare src/offsets.c with the rmw headers of ${ROS_DISTRO} (${ROS2EBPF_CI_ROS})."
     cd ${COLCON_WORKSPACE}
     local arch
     arch=$(uname -m)
@@ -168,22 +221,23 @@ function check_rmw_offsets () {
     expected=$(sed -n "s/.*{ *\"${ROS_DISTRO}\", *\"${arch}\", *\([0-9, ]*[0-9]\) *}.*/\1/p" \
         src/ros2ebpf/ros2ebpf_daemon/src/offsets.c | tr -d ',')
     local out
-    out=$(sh src/ros2ebpf/ros2ebpf_daemon/offsets/gen.sh "${COLCON_WORKSPACE}/install")
+    out=$(sh src/ros2ebpf/ros2ebpf_daemon/offsets/gen.sh "${ROS_PREFIX}" "${ROS_DISTRO}")
     echo "$out"
     local actual
     actual=$(echo "$out" | sed -n 's/.*{ *"[^"]*", *"[^"]*", *\([0-9, ]*[0-9]\) *}.*/\1/p' | tr -d ',')
     if [ -z "$expected" ] || [ "$expected" != "$actual" ]; then
-        echo "offset table row (${ROS_DISTRO}, ${arch}) = [${expected}] does not match mainline rmw = [${actual}]: update src/offsets.c"
+        echo "offset table row (${ROS_DISTRO}, ${arch}) = [${expected}] does not match the rmw of ${ROS_DISTRO} = [${actual}]: update src/offsets.c"
         exit 1
     fi
-    echo "offsets for (${ROS_DISTRO}, ${arch}) match mainline rmw: ${actual}"
+    echo "offsets for (${ROS_DISTRO}, ${arch}) match the rmw of ${ROS_DISTRO}: ${actual}"
 }
 
 function start_daemon () {
-    # `ros2 ebpf start` (mainline ros2cli) spawns the daemon detached, as root here, so no sudo.
-    # The container runs privileged in the host pid namespace (see .github/workflows/ci.yaml):
-    # the daemon loads its BPF objects on the runner kernel (verifier check) and attaches the
-    # uprobes to the librmw_implementation.so that was just built from mainline source.
+    # `ros2 ebpf start` (the ros2cli of the distribution) spawns the daemon detached, as root here,
+    # so no sudo. The container runs privileged in the host pid namespace (see
+    # .github/workflows/ci.yaml): the daemon loads its BPF objects on the runner kernel (verifier
+    # check) and attaches the uprobes to the librmw_implementation.so of the distribution: the one
+    # that was just built from mainline source, or the released binary under /opt/ros/<distro>.
     trap exit_trap ERR
     cd ${COLCON_WORKSPACE}
     ros2 ebpf --socket /tmp/r2e.sock start -c /tmp/ci.yaml --log-level info \
@@ -205,14 +259,15 @@ function stop_daemon () {
 
 function verify_daemon () {
     trap exit_trap ERR
-    echo "[${FUNCNAME[0]}]: load the BPF objects, probe the mainline librmw_implementation.so, query the daemon."
+    echo "[${FUNCNAME[0]}]: load the BPF objects, probe the librmw_implementation.so of ${ROS_DISTRO}, query the daemon."
     cd ${COLCON_WORKSPACE}
     mount -t bpf bpf /sys/fs/bpf 2>/dev/null || true
-    # the shim of the source build is not under /opt/ros/: the daemon takes it for rolling
+    # the shim of the source build is not under /opt/ros/: the daemon takes it for rolling. The one
+    # of a released distribution is /opt/ros/<distro>/lib/librmw_implementation.so, which names it.
     cat > /tmp/ci.yaml <<YAML
 host: e2e
 shims:
-  - path: ${COLCON_WORKSPACE}/install/lib/librmw_implementation.so
+  - path: ${ROS_PREFIX}/lib/librmw_implementation.so
 discover_shims: false
 exporter: {listen: 127.0.0.1:19477}
 control: {socket: /tmp/r2e.sock}
@@ -232,7 +287,7 @@ YAML
         exit 1
     fi
     echo "$metrics" | grep -q "offset_table=\"${ROS_DISTRO}/" || { echo "offset table ${ROS_DISTRO}/* not in use"; exit 1; }
-    # the CLI on the mainline ros2cli
+    # the CLI on the ros2cli of the distribution
     ros2 ebpf --help > /dev/null
     ROS2EBPF_SOCKET=/tmp/r2e.sock ros2 ebpf status
 }
@@ -242,14 +297,31 @@ function action_client_script () {
     # result, and the series of a process go with it. Every 4 s a goal of order 3 (the server
     # answers after 2 s), and once a goal the server rejects (order > 46). rclpy hands rmw the C
     # structs of the messages and the rclcpp server the C++ ones: the probes read both.
+    # The type is the one the server has: example_interfaces/action/Fibonacci on mainline,
+    # action_tutorials_interfaces/action/Fibonacci in the distributions before the move.
     cat > "$1" <<'PY'
+import importlib
+import time
+
 import rclpy
-from example_interfaces.action import Fibonacci
+import rclpy.action
 from rclpy.action import ActionClient
 from rclpy.node import Node
 
 rclpy.init()
 node = Node('e2e_action_client')
+# a method of the node since Lyrical, a function of rclpy.action before
+names_and_types = getattr(node, 'get_action_names_and_types', None) or (
+    lambda: rclpy.action.get_action_names_and_types(node))
+types = []
+deadline = time.monotonic() + 30
+while not types and time.monotonic() < deadline:
+    rclpy.spin_once(node, timeout_sec=0.5)
+    types = [t for name, t in names_and_types() if name == '/fibonacci']
+assert types, 'no action server'
+package, _, name = types[0][0].split('/')
+Fibonacci = getattr(importlib.import_module(package + '.action'), name)
+print('action type', types[0][0], flush=True)
 client = ActionClient(node, Fibonacci, 'fibonacci')
 assert client.wait_for_server(timeout_sec=30), 'no action server'
 
@@ -272,19 +344,19 @@ PY
 }
 
 function end_to_end () {
-    # Mainline demo nodes (talker, listener, add_two_ints server + a client once per second, the
-    # Fibonacci action server + an action client) run under the daemon; assertions on
+    # The demo nodes of the distribution (talker, listener, add_two_ints server + a client once per
+    # second, the Fibonacci action server + an action client) run under the daemon; assertions on
     # `ros2ebpf-ctl metrics`.
     trap exit_trap ERR
-    echo "[${FUNCNAME[0]}]: end-to-end with the mainline demo nodes."
+    echo "[${FUNCNAME[0]}]: end-to-end with the demo nodes of ${ROS_DISTRO} (${ROS2EBPF_CI_ROS})."
     cd ${COLCON_WORKSPACE}
-    local bin=${COLCON_WORKSPACE}/install/lib/demo_nodes_cpp
+    local bin=${ROS_PREFIX}/lib/demo_nodes_cpp
     export ROS_DOMAIN_ID=5
     $bin/talker > /dev/null 2>&1 &
     $bin/listener > /dev/null 2>&1 &
     $bin/add_two_ints_server > /dev/null 2>&1 &
     ( while true; do $bin/add_two_ints_client > /dev/null 2>&1 || true; sleep 1; done ) &
-    ${COLCON_WORKSPACE}/install/lib/action_tutorials_cpp/fibonacci_action_server > /dev/null 2>&1 &
+    ${ROS_PREFIX}/lib/action_tutorials_cpp/fibonacci_action_server > /tmp/action_server.log 2>&1 &
     action_client_script /tmp/action_client.py
     python3 /tmp/action_client.py > /tmp/action_client.log 2>&1 &
     DEMO_PIDS=$(jobs -p | tr '\n' ' ')
@@ -461,15 +533,15 @@ PY
     if $exporter --once --pin-root /sys/fs/bpf/ros2ebpf-ci | grep -q 'topic="/chatter"'; then echo "PASS external exporter reads the maps"; else echo "FAIL external exporter"; fail=1; fi
     mkdir -p /sys/fs/bpf/ros2ebpf-ci-abi
     local size
-    size=$(bpftool -j map show pinned /sys/fs/bpf/ros2ebpf-ci/config | sed -n 's/.*"bytes_value":\([0-9]*\).*/\1/p')
+    size=$(${BPFTOOL} -j map show pinned /sys/fs/bpf/ros2ebpf-ci/config | sed -n 's/.*"bytes_value":\([0-9]*\).*/\1/p')
     # config of ABI 1: 160 bytes; then the size of today with another ABI number in the first field
-    bpftool map create /sys/fs/bpf/ros2ebpf-ci-abi/config type array key 4 value 160 entries 1 name cfg
+    ${BPFTOOL} map create /sys/fs/bpf/ros2ebpf-ci-abi/config type array key 4 value 160 entries 1 name cfg
     if out=$($exporter --once --pin-root /sys/fs/bpf/ros2ebpf-ci-abi 2>&1); then echo "FAIL exporter accepted a map of another size"; fail=1
     elif echo "$out" | grep -q 'key/value size 4/160'; then echo "PASS exporter refuses a map of another size"; else echo "FAIL exporter, other size: $out"; fail=1; fi
     rm -f /sys/fs/bpf/ros2ebpf-ci-abi/config
-    bpftool map create /sys/fs/bpf/ros2ebpf-ci-abi/config type array key 4 value "$size" entries 1 name cfg
+    ${BPFTOOL} map create /sys/fs/bpf/ros2ebpf-ci-abi/config type array key 4 value "$size" entries 1 name cfg
     # shellcheck disable=SC2046  # one argument per byte
-    bpftool map update pinned /sys/fs/bpf/ros2ebpf-ci-abi/config key 0 0 0 0 value 99 $(yes 0 | head -$((size - 1)))
+    ${BPFTOOL} map update pinned /sys/fs/bpf/ros2ebpf-ci-abi/config key 0 0 0 0 value 99 $(yes 0 | head -$((size - 1)))
     if out=$($exporter --once --pin-root /sys/fs/bpf/ros2ebpf-ci-abi 2>&1); then echo "FAIL exporter accepted a map of another ABI"; fail=1
     elif echo "$out" | grep -q 'map ABI 99'; then echo "PASS exporter refuses a map of another ABI"; else echo "FAIL exporter, other ABI: $out"; fail=1; fi
     rm -f /sys/fs/bpf/ros2ebpf-ci-abi/config; rmdir /sys/fs/bpf/ros2ebpf-ci-abi
@@ -478,7 +550,13 @@ PY
     # only the processes started here: the container shares the host pid namespace
     kill ${DEMO_PIDS} 2>/dev/null || true
     wait 2>/dev/null || true
-    if [ "$fail" = 0 ]; then echo "e2e: all checks passed"; else echo "e2e: FAILED"; exit 1; fi
+    if [ "$fail" = 0 ]; then echo "e2e: all checks passed"; return 0; fi
+    # the two sides of the action say what they did: the type the client found, the goals of the server
+    local log
+    for log in /tmp/action_client.log /tmp/action_server.log; do
+        echo "--- ${log}"; head -40 ${log} 2>/dev/null || true
+    done
+    echo "e2e: FAILED"; exit 1
 }
 
 function journal_sink () {
@@ -592,7 +670,7 @@ function topic_statistics () {
     trap exit_trap ERR
     echo "[${FUNCNAME[0]}]: topic statistics on /statistics, opt-in."
     cd ${COLCON_WORKSPACE}
-    local bin=${COLCON_WORKSPACE}/install/lib/demo_nodes_cpp
+    local bin=${ROS_PREFIX}/lib/demo_nodes_cpp
     # the executable `ros2 run ros2ebpf topic_statistics` runs (ros2run is not built here)
     local node="${COLCON_WORKSPACE}/install/lib/ros2ebpf/topic_statistics --socket /tmp/r2e.sock"
     local cli="ros2 ebpf --socket /tmp/r2e.sock" log=/tmp/ros2ebpf_topic_statistics.log fail=0 pid
@@ -724,7 +802,7 @@ function pid_namespaces () {
     trap exit_trap ERR
     echo "[${FUNCNAME[0]}]: ROS processes in other pid namespaces than the daemon's."
     cd ${COLCON_WORKSPACE}
-    local bin=${COLCON_WORKSPACE}/install/lib/demo_nodes_cpp
+    local bin=${ROS_PREFIX}/lib/demo_nodes_cpp
     local ctl=${COLCON_WORKSPACE}/install/bin/ros2ebpf-ctl
     local sock=/tmp/r2e.sock fail=0
     # unshare ignores SIGTERM: kill it with SIGKILL, --kill-child takes the namespace down with it
@@ -815,8 +893,19 @@ function pid_namespaces () {
 
 export DEBIAN_FRONTEND=noninteractive
 export COLCON_WORKSPACE=/tmp/colcon_ws
-# rolling only (#15): the branch of ros2.repos, and the row of the offset table that is checked
-export ROS_DISTRO=rolling
+# The nodes of the tests discover each other on this host only: containers on one docker bridge
+# (two runs side by side, for two distributions) and the machines of the network would otherwise
+# share the domains used here, and a Lyrical client finds the action server of a Jazzy run.
+export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
+# The distribution (#24): the row of the offset table that is checked. rolling is the source
+# build of mainline head (ros2.repos of that branch, installed in the workspace); a released
+# distribution is its binaries under /opt/ros/<distro>.
+export ROS_DISTRO=${ROS2EBPF_CI_DISTRO:-rolling}
+case "${ROS_DISTRO}" in
+    rolling) export ROS2EBPF_CI_ROS=source ROS_PREFIX=${COLCON_WORKSPACE}/install ;;
+    jazzy|lyrical) export ROS2EBPF_CI_ROS=binary ROS_PREFIX=/opt/ros/${ROS_DISTRO} ;;
+    *) echo "ROS2EBPF_CI_DISTRO=${ROS_DISTRO}: not a supported distribution (jazzy, lyrical, rolling)"; exit 2 ;;
+esac
 export ROS2EBPF_PACKAGES="ros2ebpf_exporter ros2ebpf_daemon ros2ebpf_interfaces ros2ebpf"
 
 # mark the working space root directory, so that we can come back anytime with `cd $there`
