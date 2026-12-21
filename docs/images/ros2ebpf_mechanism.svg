@@ -94,6 +94,16 @@
   <path d="M 178 376 L 81 376 L 81 338" stroke="#444" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
   <text x="92" y="366" font-size="15" fill="#333">daemon log</text>
 
+  <!-- topic statistics (opt-in): the topic_statistics node reads the control socket and publishes -->
+  <g text-anchor="middle" fill="#1b1b1b">
+    <rect x="1084" y="236" width="150" height="100" rx="8" fill="#f4f4f4" stroke="#666" stroke-width="1.5" stroke-dasharray="6 4"/>
+    <text x="1159" y="268" font-size="17" font-weight="bold">ROS 2 topic</text>
+    <text x="1159" y="294" font-size="14">/statistics</text>
+    <text x="1159" y="316" font-size="14">MetricsMessage</text>
+  </g>
+  <path d="M 1062 376 L 1159 376 L 1159 338" stroke="#444" stroke-width="2" stroke-dasharray="6 4" fill="none" marker-end="url(#arrow)"/>
+  <text x="1150" y="366" font-size="15" fill="#333" text-anchor="end">opt-in node</text>
+
   <!-- outside -->
   <g text-anchor="middle" fill="#1b1b1b">
     <rect x="6" y="400" width="150" height="118" rx="8" fill="#f4f4f4" stroke="#666" stroke-width="1.5"/>

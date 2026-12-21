@@ -54,6 +54,7 @@ What an operator should get, on a robot that is already running:
 - <span style="color:red;">***No code change, no rebuild, no restart***</span>, and no DDS participant added to the ROS 2 graph.
 - Any RMW implementation, any client library, nodes in containers included.
 - Fleet scale with the tools operators already run: Prometheus, Alertmanager, Grafana.
+- For the tools written against `rclcpp` topic statistics: the same interface, `statistics_msgs` on `/statistics`, **opt-in**.
 - **On demand**: `ros2 ebpf start` when you want to look at a robot, `ros2 ebpf stop` when you are done, the way `ros2 daemon` is started by request.
 
 ---
@@ -65,7 +66,7 @@ What an operator should get, on a robot that is already running:
 | Change to the application | none | code and rebuild | none, a tracing session | per-process configuration | **none** |
 | Coverage | the topics you subscribe to | `rclcpp` subscriptions | `rcl` / `rclcpp` / `rmw` tracepoints | one DDS vendor | **every `rmw` endpoint, any RMW, any client library** |
 | Effect on the system | a new participant and subscription | statistics messages on a topic | every event is recorded | statistics over DDS | **a trap per call, counters in the kernel** |
-| What you get | a number on a terminal | `statistics_msgs` | trace files, post-processing | vendor topics and tools | **Prometheus counters, alerts, dashboards** |
+| What you get | a number on a terminal | `statistics_msgs` | trace files, post-processing | vendor topics and tools | **Prometheus counters, alerts, dashboards**; `statistics_msgs` too, opt-in |
 
 - ros2_tracing stays the tool for per-message latency and callback analysis; ros2ebpf answers "what is the rate, and is anything lost" with a bounded cost.
 
@@ -95,13 +96,13 @@ What an operator should get, on a robot that is already running:
 | Probe | What is counted |
 |---|---|
 | `rmw_publish`, `rmw_publish_loaned_message` | publishes, and the inter-publish interval histogram |
-| `rmw_take_with_info` (return probe) | takes with `taken == true`, sequence-number gaps |
+| `rmw_take_with_info` (return probe) | takes with `taken == true`, the interval between takes, sequence-number gaps |
 | `rmw_send_request`, `rmw_take_response` | service calls, client side; the goal and result calls of an action |
 | `rmw_take_request`, `rmw_send_response` | service calls, server side; `accepted` and `status` of an action |
 | `rmw_destroy_*`, `sched_process_exit` | cleanup: the counters live with the endpoint |
 | `udp_fail_queue_rcv_skb` (kernel tracepoint) | UDP datagrams dropped on a full receive queue |
 
-- The handle offsets are ABI: one table row per architecture, checked against mainline `rmw` in CI.
+- The handle offsets are ABI: a table row per distribution and architecture, each checked in CI.
 
 ---
 
@@ -151,9 +152,12 @@ ros2_process_info{host="main",robot="amr-07",comm="talker",pid="4211",domain_id=
 
 # Design decisions
 
+<style scoped>section { font-size: 22px; }</style>
+
 - <span style="color:red;">***The daemon never computes a rate.***</span> Counters are monotonic; `rate()` is server-side and can be re-windowed later.
 - **On demand, not a permanent service**: every probed call pays the BPF program, so it runs when statistics are wanted.
-- **Not a ROS node**: C and libbpf, no ROS dependency, no DDS participant, nothing sent on the ROS 2 domain.
+- **The daemon is not a ROS node**: C and libbpf, no ROS dependency, no DDS participant; the opt-in topic statistics have a node of their own.
+- **One branch, every distribution**: Jazzy, Lyrical and Rolling look the same from `rmw`; one daemon probes several at once.
 - **Counters live with the endpoint**: a destroyed publisher's series disappears instead of lingering at its last value.
 - **Pinned maps**: counters survive `ros2 ebpf stop` / `start`.
 - **Identity is explicit**: `host` from the OS, `robot` from the collector, `domain_id` per process; no `pid` on counters.
@@ -172,11 +176,14 @@ ros2_process_info{host="main",robot="amr-07",comm="talker",pid="4211",domain_id=
 
 # Components
 
+<style scoped>section { font-size: 22px; }</style>
+
 | Component | Package | Form |
 |---|---|---|
 | `ros2ebpfd` daemon, `ros2ebpf-ctl` | `ros2ebpf_daemon` | C, libbpf CO-RE and BPF C; no ROS dependency; started on demand by the CLI, or a container (Kubernetes DaemonSet) |
 | exporter library, `ros2ebpf-exporter` | `ros2ebpf_exporter` | C; the map to Prometheus transform; standalone binary for `exporter.mode: external` |
 | `ros2 ebpf` CLI | `ros2ebpf` | Python `ros2cli` extension |
+| `topic_statistics` node | `ros2ebpf` | opt-in; Python, `rclpy`; `statistics_msgs` from the daemon's counters |
 | control protocol | `ros2ebpf_interfaces` | JSON-RPC schema shared by the CLI and the daemon |
 | Prometheus, Alertmanager, Grafana, Alloy | `deploy/` | upstream images, unmodified; our configuration, rules, dashboards and Kubernetes manifests |
 
@@ -188,12 +195,13 @@ ros2_process_info{host="main",robot="amr-07",comm="talker",pid="4211",domain_id=
 
 # Implementation overview
 
-<style scoped>section { font-size: 23px; }</style>
+<style scoped>section { font-size: 21px; }</style>
 
 - **BPF programs** (`ros2ebpf_daemon/bpf/`): `rmw_probes.bpf.c` and `udp_drops.bpf.c`.
   - Maps keyed by `(pid, handle)`: `endpoints` (counters, histogram, name), `processes` (identity), a ring buffer for new and exited pids.
   - Topic filters are hashed and evaluated at first sight: an excluded topic costs one lookup and nothing more.
 - **Daemon** (`ros2ebpf_daemon/src/`): loader and attacher, shim discovery every 5 s, identity resolver, control socket, configuration reload without detaching.
+  - One thread, one epoll loop, non-blocking connections: a `monitor` that stays connected never holds up a scrape.
 - **Exporter** (`ros2ebpf_exporter/`): `maps.h` is the contract shared by BPF, daemon and exporter, with an ABI number checked at start.
 - **Probe families** can be attached and detached at runtime: `publish`, `take`, `services`, `udp_drops`; actions follow their services and topics.
 - **Log**: stderr and the systemd journal of the host (native protocol, no `libsystemd`): `journalctl -t ros2ebpfd` has it after the container is gone.
@@ -207,7 +215,7 @@ ros2_process_info{host="main",robot="amr-07",comm="talker",pid="4211",domain_id=
 
 | Verb | What it does |
 |---|---|
-| `start` / `stop` | spawn the daemon detached / ask it to exit; the counters stay in the pinned maps |
+| `start` / `stop` | spawn the daemon (and the opt-in statistics node) detached / ask it to exit; counters stay pinned |
 | `status`, `doctor` | health, readiness and where the log goes; kernel, BTF, bpffs, capabilities, shim symbols |
 | `top`, `monitor` | live rates without Prometheus or a browser; `monitor` is the full-screen terminal view above |
 | `enable` / `disable`, `reload`, `reset` | probe families at runtime; re-read the configuration; restart the counters from zero |
@@ -235,6 +243,29 @@ ros2_process_info{host="main",robot="amr-07",comm="talker",pid="4211",domain_id=
 | `ros2ebpf_probes_attached`, `ros2ebpf_map_entries`, … | both | daemon and exporter self-health |
 
 - Labels: `host` and `robot` on every series; `domain_id`, `comm` and `topic` / `service` / `action` on endpoint series.
+
+---
+
+# Topic statistics on a ROS topic (opt-in)
+
+<style scoped>section { font-size: 22px; }</style>
+
+- For the tools written against the topic statistics `rclcpp` had until [ros2/rclcpp#3203](https://github.com/ros2/rclcpp/pull/3203): `statistics_msgs/msg/MetricsMessage` on `/statistics`.
+- **Opt-in** (`topic_statistics.enabled`): one topic with a message per endpoint and period does not scale the way a scrape does.
+- The daemon stays a plain C process: the `topic_statistics` node of the `ros2ebpf` package reads `snapshot` over the control socket once per period and publishes the difference.
+
+| Field | Value |
+|---|---|
+| `measurement_source_name` | `host:comm:topic` by default: `main:listener:/chatter` |
+| `metrics_source`, `unit` | `publish_period` for a publisher, `message_period` for a subscription; `ms` |
+| `AVERAGE`, `SAMPLE_COUNT` | the mean interval and the number of intervals in the window |
+| `MAXIMUM`, `MINIMUM`, `STDDEV` | NaN: the probes keep a count and a sum per endpoint, not the extremes |
+
+```bash
+ros2 ebpf config set topic_statistics.enabled true
+ros2 ebpf start                # starts the node next to the daemon; `ros2 ebpf stop` ends both
+ros2 topic echo /statistics    # in the ROS domain of the shell above
+```
 
 ---
 
@@ -307,9 +338,9 @@ Dashboards are provisioned from `deploy/grafana/`, folder **ROS 2**:
 - **Message sizes** do not pass through the shim: `rmw` gets a typed struct, and the vendor library serializes it.
 - **Actions**: a goal is timed only when it starts while the probes are attached; no view in `top` / `monitor` and no alert rule yet.
 - **Domain ID** comes from the environment only; next: `rcl_init`, for processes that set it through init options.
-- **Sinks**: Prometheus text today; OTLP push and a ROS 2 topic are what the external exporter mode is for.
+- **Sinks**: Prometheus text, and opt-in `statistics_msgs` on `/statistics` with the mean period and the count only; OTLP push is what the external exporter mode is for.
 - **Platform**: Linux only, ROS 2 Jazzy, Lyrical and Rolling; packages are not yet released to the ROS build farm.
-- **Offsets are ABI, not API**: CI against mainline is the mitigation; a small stable hook in `rcl` or the `rmw` shim would be the fix.
+- **Offsets are ABI, not API**: a row per distribution, checked in CI against its `rmw`, is the mitigation; a small stable hook in `rcl` or the `rmw` shim would be the fix.
 
 ---
 

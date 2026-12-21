@@ -21,7 +21,7 @@ Every verb works locally through `/run/ros2ebpf/control.sock`, or against other 
 | `top [--topic T] [--domain D] [--kind K] [--interval S] [--once]` | live rates from two map reads (bench tool); for `client` and `service` rows `Hz` is requests and `Hz(2nd)` is responses |
 | `config show \| get KEY \| set KEY VALUE [--no-reload] \| keys` | edit the config file with validation, then reload |
 | `expectations capture [--duration S] [--takers] [-o FILE] \| show` | write expectations.yaml from observed rates |
-| `doctor [--config F] [--shim P]` | kernel, BTF, bpffs, pid namespace, capabilities, shim symbols, daemon, exporter, and whether the daemon resolves process identity |
+| `doctor [--config F] [--shim P]` | kernel, BTF, bpffs, pid namespace, capabilities, shim symbols, daemon, exporter, and whether the daemon resolves process identity; without a configured shim it checks the one of every supported distribution under `/opt/ros/<distro>/` (Jazzy, Lyrical, Rolling) and the source build of the shell, and fails on a shim of a distribution without a row in the offset table |
 | `metrics [--grep S]` | the exposition, through the control socket (works in `external` mode too) |
 
 ## `start` and privileges
