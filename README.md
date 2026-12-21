@@ -1,8 +1,8 @@
 # ros2ebpf
 
-**ROS 2 full observability statistics empowered by eBPF.**
+**Overview slides: [open in the browser](https://raw.githack.com/fujitatomoya/ros2ebpf/rolling/docs/overview.html)** ([PDF](docs/overview.pdf), [Marp source](docs/overview.md)): why ros2ebpf, how it works, a demo, and what is missing.
 
-See the [overview slide deck](https://raw.githack.com/fujitatomoya/ros2ebpf/rolling/docs/overview.html) ([PDF](docs/overview.pdf), [source](docs/overview.md)) for an introduction.
+**ROS 2 full observability statistics empowered by eBPF.**
 
 `ros2ebpf` gives you publish / take / service-call rates, action goals, results and durations, drop indicators and per-process identity for every ROS 2 process on a host, **without touching, rebuilding or restarting the nodes**.
 A small daemon (`ros2ebpfd`) attaches eBPF uprobes to the shipped `librmw_implementation.so`, aggregates in kernel maps, and serves Prometheus metrics.
@@ -68,6 +68,8 @@ flowchart TB
     bpf -- announce pid --> ident
     maps --> metrics
     procmap --> metrics
+    stats["topic_statistics node (opt-in, its own process)<br/>statistics_msgs/msg/MetricsMessage on /statistics"]
+    ctl -. snapshot once per period .-> stats
 ```
 
 Every `rmw_*` entry point receives a public handle whose first fields are `{implementation_identifier, data, topic_name|service_name}`.

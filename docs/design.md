@@ -158,12 +158,13 @@ ros2ebpf/
 ### 4.1 Responsibilities
 
 - Not a ROS node: no rclpy, no DDS participant, no sourced workspace at runtime.
-- Inputs: zero or more shim paths (`librmw_implementation.so`), the per-architecture struct offset table, `/etc/ros2ebpf/config.yaml`.
+- Inputs: zero or more shim paths (`librmw_implementation.so`), the struct offset table (a row per distribution and architecture), `/etc/ros2ebpf/config.yaml`.
 - **Attach**: resolves symbols to inode+offset (PID-independent, so processes started later are covered), verifies that the ELF exports the expected `rmw_*` symbols, and attaches `rmw_*` uprobes/uretprobes, `rmw_destroy_*` cleanup probes, `sched_process_exit`, and the UDP drop tracepoint.
   Shims used by containers are discovered through `/proc/<pid>/maps` (§13).
 - **Maps**: pinned under `/sys/fs/bpf/ros2ebpf/` so counters survive daemon restarts and so a separate reader can open them.
 - **Identity** (§4.3): host-level facts once at start, per-process facts once per PID.
 - **Control**: unix-socket RPC for the CLI; SIGHUP reloads config (filters, expectations) without detaching; enabling/disabling a probe family at runtime attaches/detaches links, maps stay.
+  Every connection (control socket, control HTTP, `/metrics`) is non-blocking and waits in the one loop of the daemon, so a client that stays connected, such as `ros2 ebpf monitor`, holds up neither a scrape nor another client (§13).
 - **Export**: runs the exporter module in-process by default (§5).
 - **Log**: lines on stderr and structured records in the systemd journal of the host (§13), so that the log outlives the container the daemon ran in.
 - Idle between scrapes; no polling of maps.
@@ -182,7 +183,7 @@ The first argument of each call is a public `rmw/types.h` struct carrying the na
 | `rmw_take_request`, `rmw_send_response` | `rmw_service_t *` | `service_name` |
 | `rmw_destroy_publisher` / `rmw_destroy_subscription` / ... | handle is **arg1** (arg0 is the node) | cleanup |
 
-Offsets are ABI, verified per architecture against mainline `rmw` in CI (`offsets/gen.sh`) and at runtime (the probe also reads `implementation_identifier` from offset 0 of every handle; a value not starting with `rmw_` is reported as `ros2ebpf_unknown_rmw_processes`).
+Offsets are ABI, verified per distribution and architecture in CI, each row against the `rmw` of its distribution (`offsets/gen.sh`), and at runtime (the probe also reads `implementation_identifier` from offset 0 of every handle; a value not starting with `rmw_` is reported as `ros2ebpf_unknown_rmw_processes`).
 Mixed fleets are the norm, so the table is keyed by both and the daemon exports which entry it used.
 
 ### 4.3 Host, robot and domain identity
@@ -310,7 +311,7 @@ Reasons:
 2. One privileged process is what operators have to reason about on 30+ hosts; two is worse.
 3. The identity join is cheap in-process and awkward over IPC.
 
-What the split still buys is kept by making the contract explicit: the daemon pins the identity table as a BPF map alongside the counters, so `ros2ebpf-exporter` can also run standalone (`exporter: {mode: external}` in config disables the in-process HTTP server) for cases that need it: an OTLP or ROS-topic sink, a hardened host where the HTTP listener must run as a different user, or debugging the daemon without a collector.
+What the split still buys is kept by making the contract explicit: the daemon pins the identity table as a BPF map alongside the counters, so `ros2ebpf-exporter` can also run standalone (`exporter: {mode: external}` in config disables the in-process HTTP server) for cases that need it: an OTLP sink (the ROS-topic sink became a node over the control protocol instead, §5.1), a hardened host where the HTTP listener must run as a different user, or debugging the daemon without a collector.
 The CLI's `status` reports which mode is active and whether the exporter endpoint answers.
 
 Implementation rule that follows: **the daemon never computes a rate**.
@@ -577,7 +578,7 @@ Cost is per host and does not grow with the number of hosts on the domain; serie
 7. **Exporter sinks**: Prometheus text, and opt-in the topic statistics on a ROS topic (§5.1), which carry the mean period and the count of a window only: no minimum, maximum or standard deviation, no message age, and the process (`comm`) where rclcpp had the node name (item 1).
    OTLP push is the motivating case left for the external exporter mode.
 8. Linux-only; `CAP_BPF` + `CAP_PERFMON` (+ `CAP_SYS_PTRACE` for identity); containerised nodes need the shim resolved through `/proc/<pid>/root`.
-9. Offsets are ABI, not API; the per-architecture table checked against mainline in CI and the runtime identifier check are the mitigation until a stable hook exists.
+9. Offsets are ABI, not API; the offset table, each row checked in CI against the `rmw` of its distribution and architecture, and the runtime identifier check are the mitigation until a stable hook exists.
 10. **Message sizes** (payload of a publish, a request, a response, the goal and result of an action) are not observable at the shim: rmw is handed a typed struct, and the serialized size only exists inside the vendor library.
     Getting it needs either a probe per RMW implementation on its serialization path, which gives up the one-probe-covers-all property of §4.2, or a size that rmw reports itself (§12).
     The bytes on the socket are not a substitute: one DDS participant multiplexes all its endpoints over a few sockets.
