@@ -12,14 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 import sys
 
 from ros2ebpf import daemon
+from ros2ebpf import topic_statistics
 from ros2ebpf.verb import VerbExtension
 
 
 class StopVerb(VerbExtension):
-    """Stop the ros2ebpfd of this host; counters stay in the pinned maps for the next start."""
+    """
+    Stop the ros2ebpfd of this host; counters stay in the pinned maps for the next start.
+
+    The topic statistics publisher, when there is one, ends with its daemon.
+    """
 
     def add_arguments(self, parser, cli_name):
         parser.add_argument(
@@ -27,6 +33,8 @@ class StopVerb(VerbExtension):
             help='How long to wait for the daemon to exit (default: %(default)s)')
 
     def main(self, *, args):
+        target = os.path.abspath(args.socket)
+        publisher = topic_statistics.running_publisher(target)
         try:
             pid = daemon.stop(args.socket, args.timeout)
         except (TimeoutError, OSError) as e:
@@ -36,4 +44,12 @@ class StopVerb(VerbExtension):
             print(f'ros2ebpfd is not running ({args.socket})')
             return 0
         print(f'ros2ebpfd (pid {pid}) stopped')
+        if publisher is not None:
+            # it looks at the control socket of its daemon a few times per second
+            if topic_statistics.wait_gone(target, args.timeout):
+                print(f'topic statistics publisher (pid {publisher}) stopped')
+            else:
+                print(f'error: the topic statistics publisher (pid {publisher}) is still running',
+                      file=sys.stderr)
+                return 1
         return 0

@@ -8,6 +8,7 @@ Design note, rev. 4 — 2026-11-04.
 - rev. 4 (2026-11-04): implementation notes (§13) recording where the first implementation deviates from or refines rev. 3, after the end-to-end run against ROS 2 nodes in a container.
 - rev. 5 (2026-11-14): ROS 2 Rolling only (#15): one offset table row per architecture, checked against mainline in CI; a shim of another distro is refused; everything builds and runs in containers on Ubuntu 26.04.
 - rev. 6 (2026-12-08): ROS 2 actions (#17, §4.5): the services and topics of an action are recognised by name and exported by action, with goals accepted and rejected, results by status and the time from goal to result.
+- rev. 7 (2026-12-21): topic statistics on a ROS topic (#31, §5.1): opt-in, `statistics_msgs/msg/MetricsMessage` on `/statistics`, published by a node of the CLI package from the daemon's counters.
 
 ## 1. Motivation
 
@@ -115,6 +116,7 @@ ros2ebpf/
 ├── ros2ebpf/                  # ros2cli verb extension (Python, ament_python)
 │   ├── ros2ebpf/verb/         # status, enable, disable, reload, top, config, expectations, doctor, metrics
 │   ├── ros2ebpf/api/          # control-protocol client: unix socket, ssh, http; fleet.yaml; rate computation
+│   ├── ros2ebpf/topic_statistics.py   # the opt-in node that publishes statistics_msgs/msg/MetricsMessage (§5.1)
 │   └── setup.py               # entry_points: ros2cli.command -> "ebpf"
 ├── ros2ebpf_daemon/           # ros2ebpfd (C, libbpf, CMake; no ROS dependency)
 │   ├── bpf/                   # BPF C programs: rmw_probes.bpf.c, udp_drops.bpf.c, vmlinux_min.h
@@ -148,6 +150,7 @@ ros2ebpf/
 | exporter → collector | Prometheus text exposition on `:9477/metrics` | `host` label on every series |
 | collector → central | `remote_write` with `robot` external label | WAL buffers link loss |
 | central → operator | Alertmanager receivers, Grafana | rules in `deploy/prometheus/rules/ros2.yaml` |
+| daemon → `topic_statistics` node → ROS graph (opt-in, §5.1) | `config` and `snapshot` of the control protocol, once per period; `statistics_msgs/msg/MetricsMessage` on `/statistics` | the only DDS participant of the project, and only when `topic_statistics.enabled` is set |
 
 ## 4. `ros2ebpfd` daemon (probe core)
 
@@ -218,6 +221,7 @@ sequenceDiagram
         B->>M: events ring buffer <- NEW_PID (if pid unseen)
     end
     B->>M: count++, period histogram bucket++, period_sum += dt, last_ns = now
+    Note over B,M: a take does the same without the histogram: count++, period_sum += dt, last_ns = now
     K-->>N: execute displaced instruction, return (~0.3–2 µs total)
     Note over N: message continues to DDS unchanged
     D->>D: drain events: /proc/pid/{comm,environ,cgroup} -> processes map
@@ -311,6 +315,31 @@ The CLI's `status` reports which mode is active and whether the exporter endpoin
 Implementation rule that follows: **the daemon never computes a rate**.
 Counters are monotonic, the scrape interval sets the time resolution, `rate()` is server-side and re-windowable.
 The exporter is a pure map-to-text transform; everything derived lives in Prometheus.
+
+### 5.1 Topic statistics on a ROS topic (#31)
+
+The second sink: the same counters as `statistics_msgs/msg/MetricsMessage` on `/statistics`, for tools written against the topic statistics rclcpp had until [ros2/rclcpp#3203](https://github.com/ros2/rclcpp/pull/3203).
+It is **opt-in** (`topic_statistics.enabled`, false by default): it is not what most installations need, and a single topic that carries a message per endpoint and period does not scale to a system with many subscriptions the way a scrape does.
+
+Placement: a node of the `ros2ebpf` package (`ros2 run ros2ebpf topic_statistics`), not the daemon and not a reader of the pinned maps.
+
+| | In the daemon | A reader of the pinned maps (the external exporter of the table above) | A node over the control protocol (chosen) |
+|---|---|---|---|
+| ROS dependency | `ros2ebpfd` links rcl and an RMW implementation: no longer a plain package, no longer installable on a host with only the shipped binaries | a second C program against rcl | none added to the daemon or the exporter; the CLI package is a ROS package already |
+| Privileges | a DDS participant inside the one root process | root (`CAP_BPF`) to open the maps, to publish a topic | the user of `ros2 ebpf start`; the control socket is all it reads |
+| The daemon probing itself | its own publishes go through the probed shim | no | no; the node is one more ROS process, counted like any other |
+| Identity join | in memory | from the pinned `processes` map | done by the daemon: `snapshot` is already joined |
+| When disabled | code and a library in the daemon nonetheless | nothing runs | nothing runs |
+
+The daemon's part is the configuration: it parses and validates the `topic_statistics` section and reports it in `status` and `config`, so one file configures a host and `reload` applies to both.
+`ros2 ebpf start` starts the node when the section is enabled and `ros2 ebpf stop` ends it; the node also ends by itself when its daemon is gone (the control socket is another file) or when a reload disables the section, and there is one per daemon (an abstract unix socket named after the target is the lock, and tells the pid).
+
+The node reads `snapshot` once per period and publishes the difference between two reads, per measurement source ([metrics.md](metrics.md#topic-statistics-on-a-ros-topic)): the number of intervals and their mean.
+This is the one place of the project where something derived leaves a host, and it stays out of the daemon: the rule above holds for `ros2ebpfd`, which exports counters only.
+For the mean interval of a subscription the take probe adds the time since the previous take to `period_sum_ns`, as the publish probe always did; there is no histogram for takes and no change of the map layout.
+Minimum, maximum and standard deviation of a window are not known from a count and a sum, and are published as NaN, the value the message defines for "no data".
+
+`rosgraph_monitor_msgs/msg/TopicStatistics` (ros-tooling/graph-monitor) is the other message in use for this; it is not part of the ROS 2 core repositories, and a second message type on the same data is a small addition to the node when it is needed.
 
 ## 6. `ros2 ebpf` CLI
 
@@ -544,7 +573,8 @@ Cost is per host and does not grow with the number of hosts on the domain; serie
 4. **Cross-host loss is a rate inequality, not a count**: no shared clock, so no per-message matching across hosts; the rules compare rates over the same window and need an expected taker count to be exact.
 5. **Domain ID coverage**: resolved from the environment only (phase 2: `rcl_init`); unreadable processes report `unknown`.
 6. **Mixed architectures**: x86_64 and aarch64 covered (LP64, arg0 in `rdi` / `x0`); the BPF object is built per arch and offsets verified per arch.
-7. **Exporter sinks**: Prometheus text only in phase 1; OTLP push and a ROS topic sink are the motivating cases for the external exporter mode.
+7. **Exporter sinks**: Prometheus text, and opt-in the topic statistics on a ROS topic (§5.1), which carry the mean period and the count of a window only: no minimum, maximum or standard deviation, no message age, and the process (`comm`) where rclcpp had the node name (item 1).
+   OTLP push is the motivating case left for the external exporter mode.
 8. Linux-only; `CAP_BPF` + `CAP_PERFMON` (+ `CAP_SYS_PTRACE` for identity); containerised nodes need the shim resolved through `/proc/<pid>/root`.
 9. Offsets are ABI, not API; the per-architecture table checked against mainline in CI and the runtime identifier check are the mitigation until a stable hook exists.
 10. **Message sizes** (payload of a publish, a request, a response, the goal and result of an action) are not observable at the shim: rmw is handed a typed struct, and the serialized size only exists inside the vendor library.
@@ -579,5 +609,6 @@ Decisions taken while building the first version, where they refine rev. 3:
 | Control client | ssh `-W` to the socket | `ros2ebpf-ctl` (C, no ROS) speaks the line protocol; the CLI runs `ssh <host> ros2ebpf-ctl rpc` | also serves as the container readiness probe and as a scripting tool on hosts without ROS |
 | Filters | hashed allow-list | hashed `name_filter` map with per-name flags (`EXCLUDE`, `SEQ_GAP`) looked up once at first sight and copied into the stats entry; `reload` re-flags existing entries | one lookup on the cold path, zero on the hot path |
 | Defaults | — | `topics.exclude` defaults to `/parameter_events` and `/rosout`; an explicit empty list clears it | matches the documented behaviour even with a minimal config |
+| ROS topic sink (#31) | a reader of the pinned maps next to the exporter, on `/ros2ebpf/statistics` | a node of the CLI package over the control protocol, `statistics_msgs/msg/MetricsMessage` on `/statistics`, opt-in (§5.1) | the standard message on the topic its consumers subscribe to; no ROS in the daemon or the exporter, no root for a DDS participant, and nothing runs unless asked for |
 | Log sink (#19) | stderr | stderr **and the systemd journal** (`log_sink: auto`), written through the journal's native protocol: one datagram per record on `/run/systemd/journal/socket`, sent without blocking (a journald that is behind is waited for 100 ms at most), with `SYSLOG_IDENTIFIER=ros2ebpfd`, `PRIORITY`, `CODE_*` and `ROS2EBPF_COMPONENT` / `_HOST` / `_ROBOT` / `_VERSION` fields; a record the journal does not take goes to stderr and is counted | stderr is where the daemon runs and is lost with its container; the journal is on the host, indexed and rotated by journald, and queried with `journalctl` live or afterwards. No `libsystemd`: the protocol is a few lines of C, the image and the dependency list stay as they are, and a container needs one read-only bind mount. The epoll loop must not stall on a journald that does not read |
 | Connections (#20) | one accepted connection at a time, served with blocking reads and writes (5 s timeouts) until it was closed | every connection (control socket, control HTTP, `/metrics`) is non-blocking and waits in one epoll set with its own input and output buffer (`server.c` of the exporter library); a protocol is a function from the bytes received to the bytes to send; a request or a response without progress for 5 s closes its connection, a control connection with nothing in flight stays, and beyond 64 connections the least recently active one makes room | the loop has one thread: a client that kept its control connection (`ros2 ebpf monitor` asks every 2 s on one connection) held it, and for as long as it ran no scrape was answered (`context deadline exceeded` in Prometheus), no other client, no ring buffer event, timer or signal was handled. Threads would need locks around the daemon state for what is a few hundred lines of event handling |

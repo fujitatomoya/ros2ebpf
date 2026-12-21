@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 /* Parses test/config_full.yaml and checks every field; also exercises offsets. */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include "config.h"
 #include "offsets.h"
 #include "log.h"
@@ -22,6 +24,10 @@ int main(int argc, char **argv)
     CHECK(c.n_action_buckets == 16 && c.action_buckets[0] == 0.01 && c.action_buckets[15] == 1800);
     CHECK(c.n_exclude == 2 && !strcmp(c.exclude[1], "/rosout"));
     CHECK(c.log_level == LOG_INFO && c.log_sink == LOG_SINK_AUTO);
+    /* topic statistics are opt-in */
+    CHECK(c.stats_enabled == 0 && !strcmp(c.stats_topic, "/statistics") && c.stats_period == 10);
+    CHECK(c.n_stats_topics == 0 && c.n_stats_source == 3 && !strcmp(c.stats_source[0], "host") &&
+          !strcmp(c.stats_source[1], "comm") && !strcmp(c.stats_source[2], "topic"));
     CHECK(config_load(&c, path) == 0);
     CHECK(!strcmp(c.host, "main"));
     CHECK(!strcmp(c.robot, "amr-07"));
@@ -43,6 +49,9 @@ int main(int argc, char **argv)
     CHECK(!strcmp(c.pin_root, "/sys/fs/bpf/test"));
     CHECK(c.log_level == LOG_DEBUG);
     CHECK(c.log_sink == LOG_SINK_JOURNAL);
+    CHECK(c.stats_enabled == 1 && !strcmp(c.stats_topic, "/robot/statistics") && c.stats_period == 2.5);
+    CHECK(c.n_stats_topics == 2 && !strcmp(c.stats_topics[0], "/scan") && !strcmp(c.stats_topics[1], "/odom"));
+    CHECK(c.n_stats_source == 4 && !strcmp(c.stats_source[0], "robot") && !strcmp(c.stats_source[3], "topic"));
 
     /* seq_gap: all */
     snprintf(path, sizeof(path), "%s/config_seqall.yaml", dir);
@@ -53,12 +62,59 @@ int main(int argc, char **argv)
     CHECK(c2.n_buckets == 31 && c2.n_action_buckets == 16);  /* defaults kept */
     CHECK(c2.n_exclude == 0);   /* explicit empty list clears the default */
     CHECK(c2.log_sink == LOG_SINK_AUTO);
+    CHECK(c2.stats_enabled == 0 && c2.n_stats_topics == 0 && c2.n_stats_source == 3);   /* defaults kept */
 
     /* invalid */
     snprintf(path, sizeof(path), "%s/config_bad.yaml", dir);
     struct config c3;
     config_defaults(&c3);
     CHECK(config_load(&c3, path) != 0);
+
+    /* topic_statistics: values the publisher could not work with are refused at load */
+    static const char *const bad_stats[] = {
+        "topic_statistics: {publish_period_seconds: 0}",
+        "topic_statistics: {publish_period_seconds: fast}",
+        "topic_statistics: {topic: \"\"}",
+        "topic_statistics: {source_name: [host, comm]}",          /* no topic */
+        "topic_statistics: {source_name: [node, topic]}",         /* unknown field */
+        "topic_statistics: {source_name: [topic, comm, topic]}",  /* twice */
+        "topic_statistics: {enabled: maybe}",
+    };
+    static const char *const good_stats[] = {
+        "topic_statistics: {enabled: true}",
+        "topic_statistics: {source_name: topic, topics: /chatter}",   /* a scalar is a list of one */
+        "topic_statistics: {topics: }",
+    };
+    char tmp[] = "/tmp/ros2ebpf_test_config_XXXXXX";
+    int tfd = mkstemp(tmp);
+    CHECK(tfd >= 0);
+    if (tfd >= 0)
+        close(tfd);
+    for (size_t i = 0; i < sizeof(bad_stats) / sizeof(bad_stats[0]) + sizeof(good_stats) / sizeof(good_stats[0]); i++) {
+        size_t n_bad = sizeof(bad_stats) / sizeof(bad_stats[0]);
+        const char *text = i < n_bad ? bad_stats[i] : good_stats[i - n_bad];
+        FILE *f = fopen(tmp, "w");
+        CHECK(f != NULL);
+        if (!f)
+            break;
+        fprintf(f, "%s\n", text);
+        fclose(f);
+        struct config c4;
+        config_defaults(&c4);
+        g_log_level = LOG_ERROR - 1;                 /* the refusals log an error each: expected */
+        int rc = config_load(&c4, tmp);
+        g_log_level = LOG_WARN;
+        if ((rc != 0) != (i < n_bad)) {
+            fprintf(stderr, "FAIL %s:%d: '%s' %s\n", __FILE__, __LINE__, text, rc ? "refused" : "accepted");
+            fails++;
+        }
+        if (i == n_bad + 1)
+            CHECK(c4.n_stats_source == 1 && !strcmp(c4.stats_source[0], "topic") &&
+                  c4.n_stats_topics == 1 && !strcmp(c4.stats_topics[0], "/chatter"));
+        if (i == n_bad + 2)
+            CHECK(c4.n_stats_topics == 0);
+    }
+    unlink(tmp);
 
     CHECK(config_runtime_immutable_changed(&c, &c2) == 1);
     CHECK(config_runtime_immutable_changed(&c, &c) == 0);

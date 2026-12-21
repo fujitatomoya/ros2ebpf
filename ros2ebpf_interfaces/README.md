@@ -34,8 +34,8 @@ Errors use the JSON-RPC error object with codes `-32700` (parse), `-32600` (inva
 | `enable` | `{family}` with `publish`, `take`, `services` or `udp_drops` | `{family, enabled, attached, expected[, warning]}`; counters are kept |
 | `disable` | `{family}` | same |
 | `reload` | none | `{message}`; re-reads config (filters, probes, buckets, expectations, log level); keys marked *restart* in `config.example.yaml` are ignored with a note in `message` |
-| `snapshot` | none | `{ts_ns, endpoints: [{pid, handle, kind, name, rmw, flags, count, count2, seq_gaps, seq_lost, period_sum_ns, comm, domain_id}]}`; `ts_ns` is CLOCK_MONOTONIC. `count`/`count2` semantics per kind: publisher: publishes / 0; subscription: takes / 0; client: requests sent / responses taken; service: requests taken / responses sent |
-| `config` | none | effective configuration (same keys as `config.yaml`) plus `path` |
+| `snapshot` | none | `{ts_ns, endpoints: [{pid, handle, kind, name, rmw, flags, count, count2, seq_gaps, seq_lost, period_sum_ns, comm, domain_id}]}`; `ts_ns` is CLOCK_MONOTONIC. `count`/`count2` semantics per kind: publisher: publishes / 0; subscription: takes / 0; client: requests sent / responses taken; service: requests taken / responses sent. `period_sum_ns`: the sum of the intervals between consecutive publishes of a publisher and between consecutive takes of a subscription (for a `get_result` client or service of an action, of the goal durations) |
+| `config` | none | effective configuration (same keys as `config.yaml`) plus `path`; the `topic_statistics` section is what the topic statistics node runs by |
 | `metrics` | none | `{text}`: the Prometheus exposition the exporter would serve |
 | `discover` | none | `{new_shims}`: run one shim discovery pass now |
 | `reset` | none | `{message, endpoints, processes}`: every endpoint, process and udp-drop entry is deleted while the probes stay attached; counters restart from zero at the next call and every pid is re-announced (what `ros2 ebpf reset` sends; Prometheus sees a counter reset) |

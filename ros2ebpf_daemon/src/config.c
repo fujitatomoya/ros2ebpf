@@ -48,6 +48,13 @@ void config_defaults(struct config *c)
     snprintf(c->pin_root, sizeof(c->pin_root), "%s", ROS2EBPF_DEFAULT_PIN_ROOT);
     c->log_level = LOG_INFO;
     c->log_sink = LOG_SINK_AUTO;
+    c->stats_enabled = 0;
+    snprintf(c->stats_topic, sizeof(c->stats_topic), "/statistics");
+    c->stats_period = 10;
+    c->n_stats_source = 3;
+    snprintf(c->stats_source[0], sizeof(c->stats_source[0]), "host");
+    snprintf(c->stats_source[1], sizeof(c->stats_source[1]), "comm");
+    snprintf(c->stats_source[2], sizeof(c->stats_source[2]), "topic");
 }
 
 static int parse_bool(const char *v, int *out)
@@ -142,6 +149,31 @@ static int apply(struct config *c, const char *path, const char *val, int in_seq
         if ((c->log_sink = log_sink_parse(val)) < 0)
             goto bad;
     }
+    else if (!strcmp(path, "topic_statistics.enabled")) { if (parse_bool(val, &c->stats_enabled)) goto bad; }
+    else if (!strcmp(path, "topic_statistics.topic")) set_str(c->stats_topic, sizeof(c->stats_topic), val);
+    else if (!strcmp(path, "topic_statistics.publish_period_seconds")) {
+        char *end;
+        c->stats_period = strtod(val, &end);
+        if (end == val || *end)
+            goto bad;
+    }
+    else if (!strcmp(path, "topic_statistics.topics")) {
+        if (!in_seq)                 /* a scalar is a list of one; empty is the empty list */
+            c->n_stats_topics = 0;
+        if (!in_seq && !*val)
+            ;
+        else if (c->n_stats_topics < CFG_MAX_NAMES)
+            set_str(c->stats_topics[c->n_stats_topics++], ROS2EBPF_NAME_LEN, val);
+        else
+            log_warn("config: topic_statistics.topics: at most %d topics, ignoring %s", CFG_MAX_NAMES, val);
+    }
+    else if (!strcmp(path, "topic_statistics.source_name")) {
+        if (!in_seq)
+            c->n_stats_source = 0;
+        if (c->n_stats_source >= CFG_MAX_SOURCE_FIELDS || strlen(val) >= sizeof(c->stats_source[0]))
+            goto bad;
+        set_str(c->stats_source[c->n_stats_source++], sizeof(c->stats_source[0]), val);
+    }
     else log_warn("config: unknown key %s (ignored)", path);
     return 0;
 bad:
@@ -160,6 +192,8 @@ static void begin_list(struct config *c, const char *path)
     else if (!strcmp(path, "histogram_buckets_seconds")) c->n_buckets = 0;
     else if (!strcmp(path, "action_duration_buckets_seconds")) c->n_action_buckets = 0;
     else if (!strcmp(path, "shims")) c->n_shims = 0;
+    else if (!strcmp(path, "topic_statistics.topics")) c->n_stats_topics = 0;
+    else if (!strcmp(path, "topic_statistics.source_name")) c->n_stats_source = 0;
 }
 
 struct frame {
@@ -191,6 +225,45 @@ static int build_path(struct frame *stack, int depth, char *out, size_t n)
         }
     }
     return seq_index;
+}
+
+/* topic_statistics: a period the publisher can keep, a topic, and for measurement_source_name
+ * fields the daemon knows, each once, with `topic` among them: without it one message would mix
+ * the periods of every topic of a process. */
+static int check_topic_statistics(const struct config *c)
+{
+    static const char *const fields[] = { "host", "robot", "domain_id", "comm", "pid", "topic" };
+    if (!(c->stats_period >= CFG_STATS_PERIOD_MIN)) {
+        log_error("config: topic_statistics.publish_period_seconds must be at least %g", CFG_STATS_PERIOD_MIN);
+        return -1;
+    }
+    if (!c->stats_topic[0]) {
+        log_error("config: topic_statistics.topic must not be empty");
+        return -1;
+    }
+    int has_topic = 0;
+    for (int i = 0; i < c->n_stats_source; i++) {
+        size_t k;
+        for (k = 0; k < sizeof(fields) / sizeof(fields[0]); k++)
+            if (!strcmp(c->stats_source[i], fields[k]))
+                break;
+        if (k == sizeof(fields) / sizeof(fields[0])) {
+            log_error("config: topic_statistics.source_name: unknown field '%s' "
+                      "(host, robot, domain_id, comm, pid, topic)", c->stats_source[i]);
+            return -1;
+        }
+        for (int j = 0; j < i; j++)
+            if (!strcmp(c->stats_source[i], c->stats_source[j])) {
+                log_error("config: topic_statistics.source_name: '%s' is listed twice", c->stats_source[i]);
+                return -1;
+            }
+        has_topic |= !strcmp(c->stats_source[i], "topic");
+    }
+    if (!has_topic) {
+        log_error("config: topic_statistics.source_name must contain topic");
+        return -1;
+    }
+    return 0;
 }
 
 static int check_buckets(const char *key, const double *b, int n)
@@ -299,6 +372,8 @@ int config_load(struct config *c, const char *path)
 
     if (check_buckets("histogram_buckets_seconds", c->buckets, c->n_buckets) ||
         check_buckets("action_duration_buckets_seconds", c->action_buckets, c->n_action_buckets))
+        return -1;
+    if (check_topic_statistics(c))
         return -1;
     if (strcmp(c->exporter_mode, "inprocess") && strcmp(c->exporter_mode, "external")) {
         log_error("config: exporter.mode must be inprocess or external");

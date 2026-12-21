@@ -31,4 +31,10 @@ expectations_file: /etc/ros2ebpf/exp.yaml
 pin_root: /sys/fs/bpf/test
 log_level: debug
 log_sink: journal
+topic_statistics:
+  enabled: true
+  topic: /robot/statistics
+  publish_period_seconds: 2.5
+  topics: [/scan, /odom]
+  source_name: [robot, host, pid, topic]
 unknown_key: ignored

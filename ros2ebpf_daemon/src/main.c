@@ -148,6 +148,17 @@ static void apply_log_sink(struct daemon *d, int announce)
                  strerror(-log_journal_error()));
 }
 
+/* ---- topic statistics ------------------------------------------------------ */
+
+/* The daemon is not a ROS node: it says where the statistics on a topic come from, and no more. */
+static void log_topic_statistics(const struct config *c)
+{
+    if (c->stats_enabled)
+        log_info("topic statistics: enabled, %s every %g s; published by the node "
+                 "`ros2 run ros2ebpf topic_statistics`, which `ros2 ebpf start` starts", c->stats_topic,
+                 c->stats_period);
+}
+
 /* ---- reload ---------------------------------------------------------------- */
 
 static void load_expectations(struct daemon *d)
@@ -205,6 +216,7 @@ static int do_reload(struct daemon *d, char *msg, size_t n)
         snprintf(fresh.control_http, sizeof(fresh.control_http), "%s", d->cfg.control_http);
         snprintf(fresh.host, sizeof(fresh.host), "%s", d->cfg.host);
     }
+    int stats_was = d->cfg.stats_enabled;
     d->cfg = fresh;
     g_log_level = d->cfg.log_level;
     log_set_fields(ROS2EBPFD_VERSION, d->hi.host, d->cfg.robot);
@@ -213,6 +225,12 @@ static int do_reload(struct daemon *d, char *msg, size_t n)
     probes_write_filters(&d->probes, &d->cfg);
     sync_families(d);
     load_expectations(d);
+    if (d->cfg.stats_enabled != stats_was) {
+        if (d->cfg.stats_enabled)
+            log_topic_statistics(&d->cfg);
+        else
+            log_info("topic statistics: disabled, the publisher node stops at its next period");
+    }
     snprintf(msg, n, "reloaded %.400s%s", d->cfg.path,
              immutable ? " (shims/listen/socket/host changes need a restart)" : "");
     log_info("%s", msg);
@@ -230,6 +248,25 @@ static void host_info_sync_shims(struct daemon *d)
     snprintf(d->hi.offset_table, sizeof(d->hi.offset_table), "%s", d->probes.offset_table);
     if (d->probes.n_shims)
         snprintf(d->hi.shim_path, sizeof(d->hi.shim_path), "%s", d->probes.shims[0].path);
+}
+
+/* The topic_statistics section of the configuration, for `config` and `status`: the publisher
+ * node and `ros2 ebpf start` read it from there, the daemon itself publishes nothing. */
+static struct json_object *topic_statistics_json(const struct config *c)
+{
+    struct json_object *ts = json_object_new_object();
+    json_object_object_add(ts, "enabled", json_object_new_boolean(c->stats_enabled));
+    json_object_object_add(ts, "topic", jstr(c->stats_topic));
+    json_object_object_add(ts, "publish_period_seconds", json_object_new_double(c->stats_period));
+    struct json_object *topics = json_object_new_array();
+    for (int i = 0; i < c->n_stats_topics; i++)
+        json_object_array_add(topics, jstr(c->stats_topics[i]));
+    json_object_object_add(ts, "topics", topics);
+    struct json_object *source = json_object_new_array();
+    for (int i = 0; i < c->n_stats_source; i++)
+        json_object_array_add(source, jstr(c->stats_source[i]));
+    json_object_object_add(ts, "source_name", source);
+    return ts;
 }
 
 static struct json_object *status_json(struct daemon *d)
@@ -313,6 +350,7 @@ static struct json_object *status_json(struct daemon *d)
     json_object_object_add(lg, "journal_identifier", jstr(LOG_IDENTIFIER));
     json_object_object_add(lg, "journal_dropped", json_object_new_int64((int64_t)log_journal_dropped()));
     json_object_object_add(o, "log", lg);
+    json_object_object_add(o, "topic_statistics", topic_statistics_json(&d->cfg));
 
     struct ros2ebpf_maps maps;
     probes_fill_maps(p, &maps);
@@ -472,6 +510,7 @@ static struct json_object *config_json(struct daemon *d)
     json_object_object_add(o, "pin_root", jstr(c->pin_root));
     json_object_object_add(o, "log_level", jstr(log_level_name(c->log_level)));
     json_object_object_add(o, "log_sink", jstr(log_sink_name(c->log_sink)));
+    json_object_object_add(o, "topic_statistics", topic_statistics_json(c));
     return o;
 }
 
@@ -769,6 +808,7 @@ int main(int argc, char **argv)
     ADD(tfd, T_TIMER);
 #undef ADD
 
+    log_topic_statistics(&d.cfg);
     log_info("ready: %d/%d probe links attached, %d shim(s), offset table %s",
              probes_total_attached(&d.probes), probes_total_expected(&d.probes), d.probes.n_shims,
              d.probes.offset_table[0] ? d.probes.offset_table : "-");

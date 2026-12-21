@@ -11,8 +11,8 @@ Every verb works locally through `/run/ros2ebpf/control.sock`, or against other 
 
 | Verb | What it does |
 |---|---|
-| `start [-c FILE] [--log-level L] [--log-file FILE] [--timeout S] [--no-sudo] [--binary P]` | spawn `ros2ebpfd` detached (via `sudo -n` when not root), wait until it answers, print the summary; exit 1 if not healthy |
-| `stop [--timeout S]` | ask the daemon to exit (counters stay in the pinned maps); exit 0 when it was not running |
+| `start [-c FILE] [--log-level L] [--log-file FILE] [--timeout S] [--no-sudo] [--binary P]` | spawn `ros2ebpfd` detached (via `sudo -n` when not root), wait until it answers, print the summary; exit 1 if not healthy. With `topic_statistics.enabled`, also start the node that publishes the topic statistics, next to a running daemon too |
+| `stop [--timeout S]` | ask the daemon to exit (counters stay in the pinned maps); exit 0 when it was not running. The topic statistics node ends with it |
 | `status [-v] [-q]` | health table; exit 1 if any configured family is not fully attached (readiness check) |
 | `enable <family>` / `disable <family>` | attach / detach `publish`, `take`, `services`, `udp_drops`; counters kept |
 | `reload` | re-read config.yaml + expectations.yaml, no detach |
@@ -48,6 +48,23 @@ I metrics at http://0.0.0.0:9477/metrics
 I control socket at /run/ros2ebpf/control.sock
 I ready: 17/17 probe links attached, 1 shim(s), offset table rolling/x86_64
 ```
+
+## Topic statistics on `/statistics`
+
+The `ros2 ebpf` verbs never create a DDS participant.
+The one process of this package that does is the node `topic_statistics`, and only when the configuration asks for it ([configuration.md](configuration.md#topic-statistics-on-a-ros-topic-opt-in)):
+
+```bash
+ros2 ebpf config set topic_statistics.enabled true
+ros2 ebpf start                       # the daemon is running already: starts the publisher node
+# topic statistics: publisher started (pid 4321), /statistics every 10 s; log: ~/.ros/log/ros2ebpf_topic_statistics.log
+ros2 topic echo /statistics           # statistics_msgs/msg/MetricsMessage, in the ROS domain of the shell above
+ros2 ebpf status -v | grep 'topic statistics'
+#   topic statistics: /statistics every 10 s, publisher pid 4321
+ros2 ebpf config set topic_statistics.enabled false   # the node ends at its next period; `ros2 ebpf stop` ends it too
+```
+
+`ros2 run ros2ebpf topic_statistics [--socket PATH | --host H]` is the same node in the foreground, for a daemon that `ros2 ebpf start` did not start.
 
 ## Day-2 operations
 

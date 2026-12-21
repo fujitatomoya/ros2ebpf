@@ -6,13 +6,14 @@
 |---|---|---|
 | `ros2ebpf_exporter/test/test_render.c` | rendering from an in-memory snapshot: aggregation by label set, exclusion tombstones, unresolved/unnamed endpoints, escaping, cumulative histogram with `+Inf`/`_sum`/`_count`, service sides, UDP attribution, expectations, process/host info, self-health, `robot`/`rmw` labels, `expectations.yaml` parser; actions: the `action` label from the five `_action` names, client and server sides, goals by `accepted`, results by `status` (zero series included), goal-duration histogram on its own bounds, feedback and status topics, raw service and topic series kept, a name that only looks like an action | `colcon test --packages-select ros2ebpf_exporter` |
 | `ros2ebpf_exporter/test/test_server.c` | the connections of the daemon's loop, with one thread as in the daemon (#20): a client that stays connected between its requests while scrapes and other clients are answered, a connection that says nothing and a request that stops in the middle (not waited for, closed after the timeout), requests in pieces and several at once, a client that does not read an 8 MiB response (the others are served, the response is complete when it reads, the connection is closed when it never does), close after the response, the connection limit, the HTTP responses (`/metrics`, `/healthz`, 404, 405, 431, 503) | same |
-| `ros2ebpf_daemon/test/test_config.c` | full `config.yaml` parse, defaults, `seq_gap: all`, empty lists clearing defaults, invalid values, immutable-key diff, `action_duration_buckets_seconds`, offset table lookup (four offsets), distro-from-path, ELF symbol check | `colcon test --packages-select ros2ebpf_daemon` |
+| `ros2ebpf_daemon/test/test_config.c` | full `config.yaml` parse, defaults, `seq_gap: all`, empty lists clearing defaults, invalid values, immutable-key diff, `action_duration_buckets_seconds`, the `topic_statistics` section (defaults, every key, values that are refused), offset table lookup (four offsets), distro-from-path, ELF symbol check | `colcon test --packages-select ros2ebpf_daemon` |
 | `ros2ebpf_daemon/test/test_log.c` | the log sinks against a datagram socket standing in for journald: the fields of a record, level to `PRIORITY`, a message of several lines, `log_sink` resolution (`auto` with and without a socket, `$JOURNAL_STREAM`, fallback to stderr), a journal that goes away and comes back, a journal that does not read (one bounded wait, lines kept on stderr and counted), a burst that journald reads late (nothing dropped) | same |
 | `ros2ebpf_daemon/test/test_control.c` | the control protocol on bytes as a connection delivers them: a line or an HTTP request in pieces, two requests at once, parse / method / request errors, a line or a body over the size limit; the real control socket with a client that stays connected while others come and go (#20) | same |
 | `ros2ebpf/test/test_api.py` | unix-socket JSON-RPC client against a fake daemon, transports from host specs, `fleet.yaml`, target resolution, table formatting, rate computation (aggregation, filters, tombstones) | `colcon test --packages-select ros2ebpf` (or `cd ros2ebpf && pytest`) |
 | `ros2ebpf/test/test_verbs.py` | config get/set on a file, value coercion, status table, ELF parser on libc and (if present) a real shim | same |
 | `ros2ebpf/test/test_monitor.py` | the `ros2 ebpf monitor` view model: rates and sparkline history, processes and health views, filter and sort, styles (gaps highlighted, idle dimmed, unhealthy red), `--once` output | same |
-| `ros2ebpf/test/test_daemon.py` | `ros2 ebpf start` / `stop`: command line (sudo or not), log file and journal in the summary, spawn detached, wait for the socket, stop through the `stop` RPC, failure paths (exit before answering, timeout, missing binary / config), against a fake `ros2ebpfd` executable | same |
+| `ros2ebpf/test/test_daemon.py` | `ros2 ebpf start` / `stop`: command line (sudo or not), log file and journal in the summary, spawn detached, wait for the socket, stop through the `stop` RPC, failure paths (exit before answering, timeout, missing binary / config), against a fake `ros2ebpfd` executable; the topic statistics publisher: not started by default, started with the daemon and next to a running one, stopped with it, a publisher that does not start | same |
+| `ros2ebpf/test/test_topic_statistics.py` | the topic statistics node without ROS: settings from the daemon's `config`, the statistics of a window from two snapshots (count and mean interval, a new endpoint, a reset, aggregation by `source_name`, domain, topic list, excluded topics), pacing of the messages, one publisher per daemon, the command that starts it, `config` keys and the `status -v` line | same |
 
 `colcon test --merge-install && colcon test-result --verbose` in the workspace (the C tests go through `ament_add_test`).
 The whole CI script, including the end-to-end test below, runs locally in the development container ([development.md](development.md), Build).
@@ -53,12 +54,19 @@ The CI container has no journald, so a datagram socket at `/run/systemd/journal/
 
 Where `/run/systemd/journal` is the one of the host (the development container of the README demo), the records go to the real journal and only the first item is checked.
 
+`topic_statistics` checks the opt-in topic statistics (#31) with the 1 Hz talker and a listener in domain 5 and a second talker in domain 6:
+
+- off by default: `ros2 ebpf start` starts no publisher and the node refuses to run by hand;
+- enabled by `reload`: `ros2 ebpf start` starts the publisher next to the running daemon, `status -v` shows it, a second start and a second node leave the one publisher;
+- a subscription of `/statistics` gets one `statistics_msgs/msg/MetricsMessage` per window for the talker (`publish_period`) and for the listener (`message_period`), and for nothing else (not the other domain, not `/rosout`, not `/statistics` itself): unit `ms`, the five data points in rclcpp's order, a mean of about 1000 ms, consecutive windows of 2 s;
+- `enabled: false` on reload ends the publisher, and `ros2 ebpf stop` ends it with the daemon.
+
 `pid_namespaces`, the last step of the script, runs nodes in another pid namespace than the daemon's (made with `unshare`, one domain per node):
 
 - daemon in the container's namespace, talker and listener in a child namespace (a container seen from its host): both counted, `ros2_process_info` has the daemon's number of the pid, and the exit is swept;
 - daemon in a nested namespace (a WSL2 distro, a kind node): a talker in the same namespace and one in a child of it are counted, one outside is not, and no pid stays unresolved.
 
-Last verified run (kernel 7.0 host, ros2dev:rolling container, mainline source), `end_to_end`, `journal_sink` and `pid_namespaces`:
+Last verified run (kernel 7.0 host, ros2dev:rolling container, mainline source), `end_to_end`, `journal_sink`, `topic_statistics` and `pid_namespaces`:
 
 ```
 PASS talker publishes /chatter in domain 5
@@ -112,6 +120,19 @@ PASS journal: the same 16 lines are on stderr
 PASS journal: log_sink journal: the journal alone after a reload
 PASS journal: without the journal the lines go to stderr and are counted (1)
 journal: all checks passed
+PASS topic statistics: off by default: 'ros2 ebpf start' starts no publisher
+PASS topic statistics: 'ros2 ebpf status -v' says off
+PASS topic statistics: the node refuses to run without the opt-in
+PASS topic statistics: enabled by a reload, no publisher yet
+PASS topic statistics: 'ros2 ebpf start' starts the publisher next to the running daemon (pid 2565442)
+PASS topic statistics: 'ros2 ebpf status -v' shows the publisher
+PASS topic statistics: a second start leaves the one publisher
+PASS topic statistics: a second node by hand ends at once
+PASS topic statistics: MetricsMessage on /statistics: period and count of the talker and of the listener, this domain only
+PASS topic statistics: the publisher of /statistics is counted in the metrics
+PASS topic statistics: disabled by a reload: the publisher ends
+PASS topic statistics: 'ros2 ebpf stop' ends the publisher with the daemon
+topic statistics: all checks passed
 PASS child namespace: talker counted
 PASS child namespace: listener counted
 PASS child namespace: pid is the daemon's (2792593, 3 inside)

@@ -7,6 +7,7 @@
 #define CFG_MAX_SHIMS   8
 #define CFG_MAX_NAMES   256
 #define CFG_MAX_BUCKETS (ROS2EBPF_HIST_BUCKETS - 1)
+#define CFG_MAX_SOURCE_FIELDS 6
 #define CFG_DEFAULT_PATH "/etc/ros2ebpf/config.yaml"
 
 struct cfg_shim {
@@ -42,7 +43,19 @@ struct config {
     char pin_root[256];
     int log_level;
     int log_sink;             /* enum log_sink */
+    /* topic_statistics: read by the publisher node of the ros2ebpf package (ros2 run ros2ebpf
+     * topic_statistics, started by `ros2 ebpf start`) through the `config` method. The daemon
+     * validates and reports the section and does nothing else with it: it is not a ROS node. */
+    int stats_enabled;
+    char stats_topic[ROS2EBPF_NAME_LEN];
+    double stats_period;      /* publish_period_seconds */
+    char stats_topics[CFG_MAX_NAMES][ROS2EBPF_NAME_LEN];
+    int n_stats_topics;       /* 0: every counted topic */
+    char stats_source[CFG_MAX_SOURCE_FIELDS][16];   /* source_name: fields of measurement_source_name */
+    int n_stats_source;
 };
+
+#define CFG_STATS_PERIOD_MIN 0.1
 
 void config_defaults(struct config *c);
 /* Returns 0, or -errno / -1 with a message on stderr. */

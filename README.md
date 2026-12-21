@@ -21,6 +21,7 @@ ros2_process_info{host="main",robot="amr-07",comm="talker",pid="4211",domain_id=
 - One daemon per Linux host; a robot is a set of hosts; a fleet is a set of robots.
 - Nodes in containers are covered automatically (the daemon finds their shim through `/proc`).
 - The daemon never computes a rate: counters are exported, Prometheus does the math.
+- Opt-in: the period of every topic as `statistics_msgs/msg/MetricsMessage` on `/statistics`, the interface of the topic statistics rclcpp had ([docs/metrics.md](docs/metrics.md#topic-statistics-on-a-ros-topic)).
 - Design: [docs/design.md](docs/design.md).
   Metrics: [docs/metrics.md](docs/metrics.md).
   Multi-host / fleet: [docs/deployment.md](docs/deployment.md).
@@ -83,6 +84,7 @@ Components:
 | `ros2ebpfd` daemon + `ros2ebpf-ctl` | `ros2ebpf_daemon` | C, libbpf CO-RE; no ROS dependency; started on demand by the CLI, or a container (Kubernetes DaemonSet) |
 | exporter library + `ros2ebpf-exporter` | `ros2ebpf_exporter` | C; the map → Prometheus transform; standalone binary for `exporter.mode: external` |
 | `ros2 ebpf` CLI | `ros2ebpf` | Python `ros2cli` extension |
+| `topic_statistics` node (opt-in) | `ros2ebpf` | Python, rclpy; publishes `statistics_msgs/msg/MetricsMessage` from the daemon's counters when `topic_statistics.enabled` is set; started by `ros2 ebpf start` |
 | control protocol | `ros2ebpf_interfaces` | JSON-RPC schema shared by CLI and daemon |
 | Prometheus / Alertmanager / Grafana / Alloy | `deploy/` | upstream images, our config |
 
@@ -253,7 +255,7 @@ docker rm -f prometheus grafana       # on the host
 - [docs/overview.md](docs/overview.md): the overview slide deck, as [slides](https://raw.githack.com/fujitatomoya/ros2ebpf/rolling/docs/overview.html) or [PDF](docs/overview.pdf).
 - [docs/configuration.md](docs/configuration.md): every key of `config.yaml`, `expectations.yaml` (expected rates per robot) and `fleet.yaml` (hosts per robot for the CLI).
 - [docs/cli.md](docs/cli.md): every `ros2 ebpf` verb, `ros2ebpf-ctl` for hosts without ROS, and day-2 operations (reconfigure, reload, reset counters).
-- [docs/metrics.md](docs/metrics.md): every series and label, with example queries.
+- [docs/metrics.md](docs/metrics.md): every series and label, with example queries; the opt-in topic statistics on `/statistics`.
 - [docs/deployment.md](docs/deployment.md): a robot made of several hosts, a fleet of robots, the collector, the central Prometheus / Alertmanager / Grafana, Kubernetes.
 - [docs/troubleshooting.md](docs/troubleshooting.md): symptoms and fixes.
 - [docs/design.md](docs/design.md): the design and the rationale behind each decision.
