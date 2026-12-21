@@ -9,7 +9,9 @@
   <author email="fujita.tomoya@triorb.co.jp">Tomoya Fujita</author>
 
   <exec_depend>python3-yaml</exec_depend>
+  <exec_depend>rclpy</exec_depend>
   <exec_depend>ros2cli</exec_depend>
+  <exec_depend>statistics_msgs</exec_depend>
 
   <test_depend>ament_copyright</test_depend>
   <test_depend>ament_flake8</test_depend>

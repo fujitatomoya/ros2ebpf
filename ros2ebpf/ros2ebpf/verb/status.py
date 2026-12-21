@@ -13,13 +13,16 @@
 # limitations under the License.
 
 import json
+import os
 import sys
 
 from ros2ebpf import daemon
+from ros2ebpf import topic_statistics
 from ros2ebpf.api import ConnectError
 from ros2ebpf.api import format_table
 from ros2ebpf.api import resolve_targets
 from ros2ebpf.api import RpcError
+from ros2ebpf.api import UnixClient
 from ros2ebpf.verb import VerbExtension
 
 
@@ -63,6 +66,9 @@ class StatusVerb(VerbExtension):
             print(f'error: {e}', file=sys.stderr)
             return 2
         results, errors = collect(clients, 'status')
+        # the topic statistics publisher of a local daemon: a process of its own, seen from here
+        publishers = {c.name: topic_statistics.running_publisher(os.path.abspath(c.path))
+                      for c in clients if isinstance(c, UnixClient)}
 
         if args.format == 'json':
             out = {name: r for name, r in results.items()}
@@ -71,14 +77,14 @@ class StatusVerb(VerbExtension):
             if not args.quiet:
                 print(json.dumps(out, indent=2, sort_keys=True))
         elif not args.quiet:
-            self.print_table(results, errors, args.verbose)
+            self.print_table(results, errors, args.verbose, publishers)
         for err in errors.values():
             print(f'error: {err}', file=sys.stderr)
         healthy = all(r.get('healthy') for r in results.values()) and not errors
         return 0 if healthy else 1
 
     @staticmethod
-    def print_table(results, errors, verbose):
+    def print_table(results, errors, verbose, publishers=None):
         rows = []
         for name, r in results.items():
             fams = r.get('probes', {})
@@ -123,6 +129,17 @@ class StatusVerb(VerbExtension):
                     dropped = lg.get('journal_dropped') or 0
                     print(f'  log: level {lg.get("level")}, sink {lg.get("sink")} -> {daemon.log_places(r)}'
                           f'{f", {dropped} record(s) not taken by the journal" if dropped else ""}')
+                ts = r.get('topic_statistics')
+                if ts is not None:
+                    line = '  topic statistics: off'
+                    if ts.get('enabled'):
+                        line = ('  topic statistics: '
+                                + topic_statistics.describe(topic_statistics.settings({'topic_statistics': ts})))
+                        if name in (publishers or {}):
+                            pid = publishers[name]
+                            line += (f', publisher pid {pid}' if pid is not None
+                                     else ", publisher NOT running ('ros2 ebpf start' starts it)")
+                    print(line)
                 ex = r.get('exporter', {})
                 print(f'  exporter: {ex.get("mode")} on {ex.get("listen")}, {ex.get("scrapes")} scrapes, '
                       f'last {ex.get("last_scrape_duration_seconds", 0) * 1000:.1f} ms, '

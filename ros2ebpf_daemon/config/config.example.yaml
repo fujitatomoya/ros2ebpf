@@ -64,3 +64,21 @@ log_level: info                       # error | warn | info | debug
 #            stderr is the journal already
 #   stderr | journal | both
 log_sink: auto
+
+# Topic statistics on a ROS topic: statistics_msgs/msg/MetricsMessage, the interface of the topic
+# statistics rclcpp had. Off unless enabled here: Prometheus is the way the statistics leave a
+# host, and one topic that carries a message per endpoint and period grows with the system.
+# The daemon is not a ROS node: the messages are published by a node of the ros2ebpf package
+# (`ros2 run ros2ebpf topic_statistics`) that `ros2 ebpf start` starts when `enabled` is true,
+# in the ROS domain of the shell it is run from, for the endpoints of that domain.
+topic_statistics:
+  enabled: false
+  topic: /statistics
+  publish_period_seconds: 10          # one window; at least 0.1
+  # Only these topics (names as rmw sees them); [] = every topic the daemon counts.
+  topics: []
+  # topics: [/scan, /odom]
+  # measurement_source_name of a message: these fields of an endpoint joined by ":". Endpoints
+  # with the same name are one message per window, so the fields also say how many there are.
+  # host, robot, domain_id, comm, pid, topic; `topic` is required.
+  source_name: [host, comm, topic]

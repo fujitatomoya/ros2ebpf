@@ -477,6 +477,11 @@ int BPF_URETPROBE(rmw_take_with_info_exit)
     if (!st)
         return 0;
     __sync_fetch_and_add(&st->count, 1);
+    /* the interval since the previous take of this subscription: the sum only, no histogram */
+    __u64 prev = st->last_ns;
+    st->last_ns = now;
+    if (prev && now > prev)
+        __sync_fetch_and_add(&st->period_sum_ns, now - prev);
 
     if ((st->flags & ROS2EBPF_F_SEQ_GAP) && args.info_ptr) {
         __u32 zero = 0;

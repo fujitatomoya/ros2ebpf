@@ -47,6 +47,12 @@ KNOWN_KEYS = {
     'pin_root': (str, '(restart)'),
     'log_level': (str, 'error|warn|info|debug'),
     'log_sink': (str, 'auto|stderr|journal|both'),
+    'topic_statistics.enabled': (bool, "publish statistics_msgs/MetricsMessage (then 'ros2 ebpf start')"),
+    'topic_statistics.topic': (str, 'where to publish, default /statistics'),
+    'topic_statistics.publish_period_seconds': (float, 'one window, at least 0.1'),
+    'topic_statistics.topics': (list, 'only these topics; [] for every counted topic'),
+    'topic_statistics.source_name': (
+        list, 'fields of measurement_source_name: host, robot, domain_id, comm, pid, topic'),
 }
 
 
@@ -86,6 +92,10 @@ def coerce(key, raw):
         if isinstance(val, int) and not isinstance(val, bool):
             return val
         raise ValueError(f'{key} expects an integer')
+    if typ is float:
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return val
+        raise ValueError(f'{key} expects a number')
     if typ is list:
         if key == 'probes.seq_gap' and val in ('all', 'none'):
             return val
@@ -167,6 +177,8 @@ class ConfigVerb(VerbExtension):
         print(f'{args.file}: {args.key} = {fmt_value(value)}')
         if '(restart)' in KNOWN_KEYS[args.key][1]:
             print('note: this key is read at start; restart ros2ebpfd for it to take effect')
+        if args.key == 'topic_statistics.enabled' and value:
+            print("note: 'ros2 ebpf start' starts the publisher node, also next to a running daemon")
         if args.no_reload:
             return 0
         try:

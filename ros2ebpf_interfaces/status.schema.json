@@ -78,6 +78,21 @@
         "journal_dropped": {"type": "integer", "description": "records the journal did not take, written to stderr instead"}
       }
     },
+    "topic_statistics": {
+      "type": "object",
+      "description": "the topic_statistics section of config.yaml; absent from a ros2ebpfd without it. The daemon publishes nothing itself: the topic_statistics node of the ros2ebpf package reads this section and publishes statistics_msgs/msg/MetricsMessage while `enabled` is true",
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "topic": {"type": "string"},
+        "publish_period_seconds": {"type": "number"},
+        "topics": {"type": "array", "items": {"type": "string"}, "description": "only these topics; empty: every counted topic"},
+        "source_name": {
+          "type": "array",
+          "items": {"enum": ["host", "robot", "domain_id", "comm", "pid", "topic"]},
+          "description": "fields of measurement_source_name, joined by ':'"
+        }
+      }
+    },
     "maps": {
       "type": "object",
       "properties": {

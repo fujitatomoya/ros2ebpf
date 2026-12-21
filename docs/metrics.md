@@ -87,6 +87,62 @@ What the probes do not see:
   It would take a probe per RMW implementation, or a size reported by rmw itself ([design.md](design.md), section 11).
 - **Dropped messages as a count per action**: a request or response that is lost shows as a difference between the two sides (cookbook below), feedback and status messages as sequence gaps when the topic is in `probes.seq_gap`, and datagrams dropped by the kernel as `ros2_udp_rcvbuf_drop_total` of the process.
 
+## Topic statistics on a ROS topic
+
+Opt-in, for tools that read `statistics_msgs/msg/MetricsMessage` on `/statistics`: the interface of the topic statistics rclcpp had until [ros2/rclcpp#3203](https://github.com/ros2/rclcpp/pull/3203).
+Nothing is published unless `topic_statistics.enabled` is true ([configuration.md](configuration.md#topic-statistics-on-a-ros-topic-opt-in)).
+The messages are made from the counters behind the series above, by the node `topic_statistics` of the `ros2ebpf` package; the daemon is not a ROS node.
+
+One message per measurement source and metric, every `publish_period_seconds`:
+
+| Field | Value |
+|---|---|
+| `measurement_source_name` | the `source_name` fields of the endpoint joined by `:`; with the default `[host, comm, topic]`: `main:listener:/chatter` |
+| `metrics_source` | `message_period` for a subscription (the name rclcpp used), `publish_period` for a publisher |
+| `unit` | `ms` |
+| `window_start`, `window_stop` | ROS time of the two reads of the counters the window lies between; a window starts where the one before ends |
+| `statistics` | five data points, in the order rclcpp had them: `AVERAGE`, `MAXIMUM`, `MINIMUM`, `SAMPLE_COUNT`, `STDDEV` |
+
+| Data point | Value |
+|---|---|
+| `SAMPLE_COUNT` | intervals between consecutive publishes (takes) of one endpoint that ended in the window: the messages of the window, one less for the first message of an endpoint |
+| `AVERAGE` | the mean of those intervals in ms, from the time of each call in the probe (their sum over their count, not the window over the count); NaN when there is none |
+| `MAXIMUM`, `MINIMUM`, `STDDEV` | NaN, "no data is available" in `StatisticDataPoint.msg`: the probes keep a count and a sum per endpoint, not the extremes of a window |
+
+```
+measurement_source_name: main:listener:/chatter
+metrics_source: message_period
+unit: ms
+window_start: {sec: 1797809550, nanosec: 819214792}
+window_stop: {sec: 1797809560, nanosec: 819893101}
+statistics: [{data_type: 1, data: 99.998}, {data_type: 3, data: .nan}, {data_type: 2, data: .nan}, {data_type: 5, data: 100.0}, {data_type: 4, data: .nan}]
+```
+
+What is in the messages:
+
+- The publishers and subscriptions of the topics the daemon counts (`topics.exclude` applies), only those of `topic_statistics.topics` when that list is not empty.
+  Services are not topics; of an action, the feedback and status topics are.
+- The ROS domain of the node, which is the one of the shell `ros2 ebpf start` was run from: endpoints of other domains are left out, an endpoint whose domain is unknown stays in.
+- Not the statistics topic itself: its publisher is the node and its subscriptions are the readers.
+  It is in the series above like any other topic (`ros2_rmw_publish_total{comm="topic_statistic",topic="/statistics"}`), which is where the cost of this feature in messages can be read.
+- Endpoints with the same `measurement_source_name` are one message, the way endpoints with the same labels are one series: their intervals are counted together.
+  `source_name` therefore also sets how many messages there are: `[topic]` is one message per topic and side for the whole host, `pid` in the list separates processes of one name.
+- An endpoint without a message in the window is reported with a `SAMPLE_COUNT` of 0 and no average: a topic that stalls stays visible.
+
+One topic carries every source, so its rate grows with the system: a host with 500 publishers and subscriptions is 500 messages per period with the default `source_name`.
+A window is not sent in one burst but 10 ms apart at most and within half of the period, so that a subscription with the default history depth of 10 gets all of it.
+The topic is reliable, volatile, with a history depth of 100.
+`publish_period_seconds`, `topics` and `source_name` are the means to keep it small; where every endpoint of a robot matters, Prometheus is the interface that scales.
+
+Compared with the topic statistics of rclcpp:
+
+- The source is a process (`comm`), not a node: rmw is not told the node of a publisher or subscription ([design.md](design.md), section 11).
+- The topic is in the name of the source; rclcpp had the node name only.
+- `message_period` is measured where rmw hands the message over (`rmw_take_with_info` returning a message), before the subscription callback runs.
+- `publish_period` is new: the same statistic on the publishing side.
+- `message_age` is not measured.
+- A robot of several hosts has one node per host (one per daemon), each with the endpoints of its host; `host` in `source_name` tells them apart on the shared topic.
+
 ## Robot-level data
 
 | Metric | Type | Meaning |

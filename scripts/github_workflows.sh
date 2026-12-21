@@ -10,15 +10,15 @@
 # ros2ebpf follows rolling only (fujitatomoya/ros2ebpf#8, #15): the daemon
 # probes librmw_implementation.so through struct offsets of rmw, and the
 # CLI is a ros2cli plugin. Mainline head of rmw, rmw_implementation,
-# ros2cli, demo_nodes_cpp and action_tutorials_cpp (with everything they
-# need) is built from source here; then the offset table in ros2ebpf_daemon/src/offsets.c is
+# ros2cli, statistics_msgs, demo_nodes_cpp and action_tutorials_cpp (with
+# everything they need) is built from source here; then the offset table in ros2ebpf_daemon/src/offsets.c is
 # checked against the mainline rmw headers, the daemon attaches its
 # uprobes to the mainline-built librmw_implementation.so, `ros2 ebpf
 # start` / `stop` on the mainline ros2cli drive its lifecycle, and the
 # end-to-end test runs the mainline demo nodes under the daemon and
 # asserts on the metrics. Then the daemon log is checked on stderr and in
-# the journal, and the last step runs nodes in other pid namespaces than
-# the daemon's.
+# the journal, the opt-in topic statistics are read from /statistics, and
+# the last step runs nodes in other pid namespaces than the daemon's.
 #
 # To avoid updating and modifying the files under `.github/workflows`,
 # this script should be adjusted accordingly, and `.github/workflows`
@@ -109,7 +109,7 @@ function install_build_dependencies () {
     cd ${COLCON_WORKSPACE}
     rosdep update --rosdistro ${ROS_DISTRO}
     local paths
-    paths=$(colcon list --paths-only --packages-up-to rmw ros2cli demo_nodes_cpp action_tutorials_cpp ${ROS2EBPF_PACKAGES})
+    paths=$(colcon list --paths-only --packages-up-to rmw ros2cli statistics_msgs demo_nodes_cpp action_tutorials_cpp ${ROS2EBPF_PACKAGES})
     # Skipped keys: the packages under COLCON_IGNORE (setup_colcon_env), which rosdep would
     # otherwise install as binaries (rmw_connextdds pulls RTI Connext, whose license prompt stops
     # apt), and their vendored middlewares; libbpf-dev and bpftool have no rosdep key yet,
@@ -125,17 +125,18 @@ function install_build_dependencies () {
 
 function build_colcon_package () {
     trap exit_trap ERR
-    echo "[${FUNCNAME[0]}]: build rmw, rmw_implementation, ros2cli, demo_nodes_cpp, action_tutorials_cpp (mainline) and the ros2ebpf packages."
+    echo "[${FUNCNAME[0]}]: build rmw, rmw_implementation, ros2cli, statistics_msgs, demo_nodes_cpp, action_tutorials_cpp (mainline) and the ros2ebpf packages."
     cd ${COLCON_WORKSPACE}
     # Mainline first: ros2cli pulls rclpy, rcl and rmw_implementation (with Fast DDS),
     # demo_nodes_cpp adds rclcpp, action_tutorials_cpp adds rclcpp_action and the Fibonacci action
-    # server. Release and no test targets keep it within the runner's disk;
+    # server, statistics_msgs is the message of the topic statistics node of ros2ebpf.
+    # Release and no test targets keep it within the runner's disk;
     # the build trees are dropped afterwards, install/ is all the rest needs.
     # RMW_IMPLEMENTATION_DISABLE_RUNTIME_SELECTION=OFF: with a single RMW available,
     # rmw_implementation would link to it directly and not build librmw_implementation.so, the
     # library the daemon probes.
     colcon build --merge-install --event-handlers console_cohesion+ \
-        --packages-up-to rmw ros2cli demo_nodes_cpp action_tutorials_cpp \
+        --packages-up-to rmw ros2cli statistics_msgs demo_nodes_cpp action_tutorials_cpp \
         --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
                      -DRMW_IMPLEMENTATION_DISABLE_RUNTIME_SELECTION=OFF
     du -sh build install | tr '\n' ' '; echo; df -h /tmp | tail -1
@@ -582,6 +583,137 @@ PY
     if [ "$fail" = 0 ]; then echo "journal: all checks passed"; else echo "journal: FAILED"; exit 1; fi
 }
 
+function topic_statistics () {
+    # Topic statistics on a ROS topic (#31): statistics_msgs/msg/MetricsMessage on /statistics, from
+    # the node `ros2 run ros2ebpf topic_statistics`. Opt-in: nothing runs and nothing is published
+    # until topic_statistics.enabled is true in the configuration, then `ros2 ebpf start` starts the
+    # node and it ends with the daemon. The talker publishes at 1 Hz; a second talker in another
+    # domain must stay out of the statistics of this one.
+    trap exit_trap ERR
+    echo "[${FUNCNAME[0]}]: topic statistics on /statistics, opt-in."
+    cd ${COLCON_WORKSPACE}
+    local bin=${COLCON_WORKSPACE}/install/lib/demo_nodes_cpp
+    # the executable `ros2 run ros2ebpf topic_statistics` runs (ros2run is not built here)
+    local node="${COLCON_WORKSPACE}/install/lib/ros2ebpf/topic_statistics --socket /tmp/r2e.sock"
+    local cli="ros2 ebpf --socket /tmp/r2e.sock" log=/tmp/ros2ebpf_topic_statistics.log fail=0 pid
+    ok() { echo "PASS topic statistics: $1"; }
+    ko() { echo "FAIL topic statistics: $1"; fail=1; }
+    export ROS_DOMAIN_ID=5
+    $bin/talker > /dev/null 2>&1 &
+    local nodes=$!
+    $bin/listener > /dev/null 2>&1 &
+    nodes="$nodes $!"
+    ROS_DOMAIN_ID=6 $bin/talker > /dev/null 2>&1 &
+    nodes="$nodes $!"
+    rm -f $log
+
+    # off by default: no node, no word about it, and the node refuses to run by hand
+    start_daemon > /tmp/start.out
+    cat /tmp/start.out
+    if grep -q 'topic statistics' /tmp/start.out || [ -e $log ]; then ko "off by default"; else ok "off by default: 'ros2 ebpf start' starts no publisher"; fi
+    if $cli status -v | grep -q '^  topic statistics: off$'; then ok "'ros2 ebpf status -v' says off"; else ko "'ros2 ebpf status -v' while off"; fi
+    if $node > /tmp/statistics.out 2>&1; then
+        ko "the node ran without the opt-in"
+    elif grep -q 'topic statistics are off' /tmp/statistics.out; then ok "the node refuses to run without the opt-in"; else ko "refusal: $(cat /tmp/statistics.out)"; fi
+
+    # opt in: the configuration, a reload, and `ros2 ebpf start` next to the running daemon
+    cat >> /tmp/ci.yaml <<YAML
+topic_statistics:
+  enabled: true
+  publish_period_seconds: 2
+  topics: [/chatter, /rosout]
+  source_name: [host, domain_id, comm, topic]
+YAML
+    $cli reload > /dev/null
+    if $cli status -v | grep -q "topic statistics: /statistics every 2 s, 2 topic(s), publisher NOT running"; then ok "enabled by a reload, no publisher yet"; else ko "status after the reload"; fi
+    start_daemon > /tmp/start.out
+    cat /tmp/start.out
+    pid=$(sed -n 's/^topic statistics: publisher started (pid \([0-9]*\)), \/statistics every 2 s, 2 topic(s); log: .*/\1/p' /tmp/start.out)
+    if grep -q 'ros2ebpfd already running' /tmp/start.out && [ -n "$pid" ] && [ "$(cat /proc/$pid/comm)" = topic_statistic ]; then
+        ok "'ros2 ebpf start' starts the publisher next to the running daemon (pid $pid)"
+    else
+        ko "'ros2 ebpf start' with topic statistics enabled"
+    fi
+    if $cli status -v | grep -q "topic statistics: /statistics every 2 s, 2 topic(s), publisher pid ${pid:-none}$"; then ok "'ros2 ebpf status -v' shows the publisher"; else ko "status with the publisher"; fi
+    start_daemon > /tmp/start.out
+    if grep -q "topic statistics: publisher already running (pid ${pid:-none})" /tmp/start.out; then ok "a second start leaves the one publisher"; else ko "second start: $(cat /tmp/start.out)"; fi
+    if $node 2>&1 | grep -q "running already (pid ${pid:-none})"; then ok "a second node by hand ends at once"; else ko "second node by hand"; fi
+
+    # what a subscription of /statistics gets: the layout of rclcpp's topic statistics, per window
+    if python3 - <<'PY'
+import math
+import time
+
+import rclpy
+from statistics_msgs.msg import MetricsMessage
+from statistics_msgs.msg import StatisticDataType as T
+
+rclpy.init()
+node = rclpy.create_node('e2e_statistics', start_parameter_services=False, enable_rosout=False)
+got = []
+node.create_subscription(MetricsMessage, '/statistics', got.append, 100)
+end = time.monotonic() + 11
+while time.monotonic() < end:
+    rclpy.spin_once(node, timeout_sec=0.2)
+
+by_key = {}
+for m in got:
+    by_key.setdefault((m.measurement_source_name, m.metrics_source), []).append(m)
+print({k: len(v) for k, v in by_key.items()})
+# the talker and the listener of this domain, one message each per window, and nothing else: not
+# the talker of domain 6, not /rosout (excluded by the daemon), not /statistics itself
+assert set(by_key) == {('e2e:5:talker:/chatter', 'publish_period'), ('e2e:5:listener:/chatter', 'message_period')}, set(by_key)
+order = [T.STATISTICS_DATA_TYPE_AVERAGE, T.STATISTICS_DATA_TYPE_MAXIMUM, T.STATISTICS_DATA_TYPE_MINIMUM,
+         T.STATISTICS_DATA_TYPE_SAMPLE_COUNT, T.STATISTICS_DATA_TYPE_STDDEV]
+for key, msgs in by_key.items():
+    assert 3 <= len(msgs) <= 6, (key, len(msgs))
+    for m in msgs:
+        assert m.unit == 'ms', m
+        assert [s.data_type for s in m.statistics] == order, m
+        average, maximum, minimum, count, stddev = [s.data for s in m.statistics]
+        window = (m.window_stop.sec - m.window_start.sec) + (m.window_stop.nanosec - m.window_start.nanosec) / 1e9
+        assert 1.5 < window < 2.5, (key, window)
+        assert 1 <= count <= 3, (key, count)                  # 1 Hz for 2 s
+        assert 900 < average < 1100, (key, average)           # the mean interval, in ms
+        assert math.isnan(maximum) and math.isnan(minimum) and math.isnan(stddev), m
+    stops = [(m.window_stop.sec, m.window_stop.nanosec) for m in msgs]
+    starts = [(m.window_start.sec, m.window_start.nanosec) for m in msgs]
+    assert starts[1:] == stops[:-1], (key, starts, stops)     # a window starts where the one before ends
+PY
+    then ok "MetricsMessage on /statistics: period and count of the talker and of the listener, this domain only"; else ko "messages on /statistics"; fi
+    # the node is a ROS process like any other: its publisher is in the metrics
+    if ./install/bin/ros2ebpf-ctl -s /tmp/r2e.sock metrics | grep -qE "^ros2_rmw_publish_total\{host=\"e2e\",domain_id=\"5\",comm=\"topic_statistic\",topic=\"/statistics\"\} [1-9]"; then
+        ok "the publisher of /statistics is counted in the metrics"
+    else
+        ko "no ros2_rmw_publish_total for /statistics"
+    fi
+
+    # switched off by the configuration: the node ends at its next period
+    sed -i 's/^  enabled: true$/  enabled: false/' /tmp/ci.yaml
+    $cli reload > /dev/null
+    sleep 4
+    if [ -n "$pid" ] && [ ! -d /proc/$pid ] && grep -q 'stopping: topic_statistics.enabled is false' $log; then ok "disabled by a reload: the publisher ends"; else ko "publisher after enabled: false"; fi
+    # and the node ends with its daemon
+    sed -i 's/^  enabled: false$/  enabled: true/' /tmp/ci.yaml
+    $cli reload > /dev/null
+    start_daemon > /tmp/start.out
+    pid=$(sed -n 's/^topic statistics: publisher started (pid \([0-9]*\)).*/\1/p' /tmp/start.out)
+    $cli stop > /tmp/stop.out
+    cat /tmp/stop.out
+    if [ -n "$pid" ] && grep -q "topic statistics publisher (pid $pid) stopped" /tmp/stop.out && [ ! -d /proc/$pid ]; then ok "'ros2 ebpf stop' ends the publisher with the daemon"; else ko "'ros2 ebpf stop' with a publisher"; fi
+
+    sed -i '/^topic_statistics:/,$d' /tmp/ci.yaml
+    # shellcheck disable=SC2086  # one argument per pid
+    kill $nodes 2>/dev/null || true
+    wait $nodes 2>/dev/null || true
+    if [ "$fail" = 0 ]; then
+        echo "topic statistics: all checks passed"
+    else
+        [ -f $log ] && { echo "--- $log"; tail -20 $log; }
+        echo "topic statistics: FAILED"; exit 1
+    fi
+}
+
 function pid_namespaces () {
     # ROS processes in another pid namespace than the daemon's. `unshare` makes the namespaces, so
     # this needs no container runtime; the relation is the one of a container to its host.
@@ -703,6 +835,7 @@ check_rmw_offsets
 verify_daemon
 end_to_end
 journal_sink
+topic_statistics
 pid_namespaces
 
 exit 0

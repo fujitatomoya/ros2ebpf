@@ -37,6 +37,11 @@ Set `robot:` only if you do not run a collector that adds the `robot` label ([de
 | `pin_root` | `/sys/fs/bpf/ros2ebpf` | (*restart*) |
 | `log_level` | `info` | `error`, `warn`, `info`, `debug` |
 | `log_sink` | `auto` | where the log goes: `auto`, `stderr`, `journal`, `both` ([below](#the-daemon-log-stderr-and-the-systemd-journal)) |
+| `topic_statistics.enabled` | `false` | publish the topic statistics as `statistics_msgs/msg/MetricsMessage` ([below](#topic-statistics-on-a-ros-topic-opt-in)); the publisher node is started by `ros2 ebpf start` |
+| `topic_statistics.topic` | `/statistics` | the topic they are published on |
+| `topic_statistics.publish_period_seconds` | `10` | one window and one round of messages, at least 0.1 |
+| `topic_statistics.topics` | `[]` | only these topics, by the name rmw sees; `[]` is every topic the daemon counts |
+| `topic_statistics.source_name` | `[host, comm, topic]` | fields of `measurement_source_name`, joined by `:`: `host`, `robot`, `domain_id`, `comm`, `pid`, `topic`; `topic` is required. Endpoints with the same name are one message per window |
 
 `ros2 ebpf config show | get KEY | set KEY VALUE | keys` edits this file with validation and reloads the daemon ([cli.md](cli.md#day-2-operations)).
 
@@ -89,6 +94,40 @@ journalctl -F ROS2EBPF_COMPONENT                            # the values a field
 `MESSAGE` is the line without the timestamp and the level letter that stderr has: the journal keeps its own time and `PRIORITY`.
 Reading the journal needs root or the `systemd-journal` (or `adm`) group.
 Only the daemon logs to the journal: `ros2ebpf-exporter` and `ros2ebpf-ctl` are commands and write to their stderr.
+
+### Topic statistics on a ROS topic (opt-in)
+
+The statistics leave a host as Prometheus series.
+For tools that read the interface of the topic statistics rclcpp had, they can also be published as `statistics_msgs/msg/MetricsMessage` on `/statistics`: the period of the messages of every publisher and subscription, per window ([metrics.md](metrics.md#topic-statistics-on-a-ros-topic) describes the messages).
+This is off unless `topic_statistics.enabled` is true: it is not what most installations need, and one topic with a message per endpoint and period grows with the system.
+
+```yaml
+topic_statistics:
+  enabled: true
+  publish_period_seconds: 10
+  topics: [/scan, /odom]            # optional: only these
+```
+
+`ros2ebpfd` is not a ROS node and does not become one.
+The messages are published by a node of the `ros2ebpf` package, `topic_statistics`, which reads the daemon over the control socket once per period:
+
+- `ros2 ebpf start` starts the node, detached, when `enabled` is true, and says so; next to a daemon that is running already too, so `ros2 ebpf config set topic_statistics.enabled true` followed by `ros2 ebpf start` is enough.
+- The node runs as the user of `ros2 ebpf start`, with that shell's environment: `ROS_DOMAIN_ID` is the domain it publishes in and reports the endpoints of, `RMW_IMPLEMENTATION` its middleware.
+  Its log is next to the daemon's (`~/.ros/log/ros2ebpf_topic_statistics.log`).
+- It ends with its daemon (`ros2 ebpf stop` waits for it), and at its next period after a reload that sets `enabled` to false.
+  The other keys are applied at the next period after a reload.
+- There is one node per daemon: a second one says so and ends.
+- `ros2 ebpf status -v` shows the settings and whether the node runs.
+
+Where the daemon was not started by `ros2 ebpf start` (in the foreground, or the image of the DaemonSet, which has no ROS), run the node from any ROS 2 environment that reaches the daemon:
+
+```bash
+ros2 run ros2ebpf topic_statistics                       # the daemon of this host, /run/ros2ebpf/control.sock
+ros2 run ros2ebpf topic_statistics --socket /path/to/control.sock
+ros2 run ros2ebpf topic_statistics --host main:9478      # control.http of another host (or user@host through ssh)
+```
+
+It takes everything from the configuration of the daemon it talks to, and refuses to run while `enabled` is false there.
 
 ## `/etc/ros2ebpf/expectations.yaml` (per robot)
 

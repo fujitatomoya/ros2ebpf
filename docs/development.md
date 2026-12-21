@@ -61,6 +61,7 @@ ros2ebpf_daemon/src/ros2ebpf-ctl.c          thin control client
 
 ros2ebpf/ros2ebpf/api/__init__.py           transports (unix/ssh/http), fleet.yaml, rate computation
 ros2ebpf/ros2ebpf/verb/*.py                 one file per verb
+ros2ebpf/ros2ebpf/topic_statistics.py       the opt-in node: snapshot differences -> statistics_msgs/msg/MetricsMessage
 ```
 
 ## The map contract
@@ -137,7 +138,7 @@ There are no release branches yet: the first one is created when the packages ar
 
 `.github/workflows/ci.yaml`, rolling only:
 
-- `rolling`: `scripts/github_workflows.sh` inside the `tomoyafujita/ros2dev:rolling` container (privileged): Rolling source build of `rmw` / `rmw_implementation` / `ros2cli` / `demo_nodes_cpp`, `colcon build` + `colcon test` of all packages, flake8, offset table vs. mainline `rmw`, the daemon probing the mainline `librmw_implementation.so` (BPF verifier, all links attached), `ros2 ebpf` on mainline ros2cli, and the end-to-end test with the mainline demo nodes.
+- `rolling`: `scripts/github_workflows.sh` inside the `tomoyafujita/ros2dev:rolling` container (privileged): Rolling source build of `rmw` / `rmw_implementation` / `ros2cli` / `statistics_msgs` / `demo_nodes_cpp`, `colcon build` + `colcon test` of all packages, flake8, offset table vs. mainline `rmw`, the daemon probing the mainline `librmw_implementation.so` (BPF verifier, all links attached), `ros2 ebpf` on mainline ros2cli, and the end-to-end test with the mainline demo nodes.
   The workflow file only calls the script, so CI changes are script changes that run identically with the `docker run` above.
 - `arm64`: the same script on an aarch64 runner (`ubuntu-24.04-arm`), so the BPF objects go through the arm64 verifier, the uprobes attach to an arm64 `librmw_implementation.so`, the `aarch64` rows are checked against mainline `rmw`, and the end-to-end test runs on aarch64.
   `ros2dev` is amd64 only, so the job runs in `ros:rolling-ros-base` (vcs, colcon, rosdep, compilers) with `ROS2EBPF_CI_ROSDEP=1`: the script installs the build dependencies of the packages it builds with `rosdep` before the build.

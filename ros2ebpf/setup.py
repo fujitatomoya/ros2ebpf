@@ -28,10 +28,15 @@ setup(
     description='The ebpf command for ROS 2 command line tools: control and query ros2ebpfd.',
     long_description="""\
 The package provides the `ros2 ebpf` command, which talks to the ros2ebpfd daemon over its
-control socket (or ssh / HTTP for other hosts of a robot). It never creates a DDS participant.""",
+control socket (or ssh / HTTP for other hosts of a robot). It never creates a DDS participant.
+The one process that does is the `topic_statistics` node, which publishes the statistics as
+statistics_msgs/msg/MetricsMessage when the configuration of the daemon asks for it.""",
     license='Apache-2.0',
     extras_require={'test': ['pytest']},
     entry_points={
+        'console_scripts': [
+            'topic_statistics = ros2ebpf.topic_statistics:main',
+        ],
         'ros2cli.command': [
             'ebpf = ros2ebpf.command.ebpf:EbpfCommand',
         ],

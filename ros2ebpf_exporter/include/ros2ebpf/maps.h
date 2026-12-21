@@ -102,11 +102,12 @@ struct ros2ebpf_endpoint_stats {
     __u16 role;                               /* copy of endpoint_info.role */
     __u64 count;                              /* publishes / takes; client: requests sent; service: requests taken */
     __u64 count2;                             /* client: responses taken; service: responses sent; else 0 */
-    __u64 last_ns;                            /* bpf_ktime_get_ns() of the previous hit (publishers) */
+    __u64 last_ns;                            /* bpf_ktime_get_ns() of the previous hit (publishers, subscriptions) */
     __u64 last_seq;                           /* last publication_sequence_number seen (subscriptions) */
     __u64 seq_gaps;                           /* number of gap events (not messages lost) */
     __u64 seq_lost;                           /* sum of (seq - last_seq - 1) over gap events */
-    __u64 period_sum_ns;                      /* histogram _sum: inter-hit intervals (publishers), goal durations (get_result) */
+    __u64 period_sum_ns;                      /* publishers: inter-hit intervals, the _sum of hist[]; subscriptions: intervals
+                                                 between takes (no histogram); get_result: goal durations, the _sum of hist[] */
     __u64 hist[ROS2EBPF_HIST_BUCKETS];        /* publishers: inter-hit interval, bounds_ns; get_result clients and services:
                                                  goal request to result response, action_bounds_ns. Cumulative in exporter */
     __u64 action[ROS2EBPF_AC_COUNT];          /* enum ros2ebpf_action_counter, send_goal and get_result endpoints */

@@ -18,11 +18,13 @@ import argparse
 import os
 import stat
 import subprocess
+import sys
 import textwrap
 
 import pytest
 
 from ros2ebpf import daemon
+from ros2ebpf import topic_statistics
 from ros2ebpf.verb.reset import ResetVerb
 from ros2ebpf.verb.start import StartVerb
 from ros2ebpf.verb.stop import StopVerb
@@ -65,6 +67,10 @@ FAKE_DAEMON = textwrap.dedent('''\
             elif req['method'] == 'stop':
                 result = {'message': 'stopping'}
                 stop = True
+            elif req['method'] == 'config' and 'topic_statistics:' in cfg:   # a daemon that has the section
+                result = {'robot': '', 'topic_statistics': {
+                    'enabled': 'enabled: true' in cfg, 'topic': '/statistics',
+                    'publish_period_seconds': 2.0, 'topics': [], 'source_name': ['host', 'comm', 'topic']}}
             elif req['method'] == 'reset':
                 result = {'message': 'reset: forgot 2 endpoint(s), 1 process(es), 0 udp port(s); '
                                      'counters restart from zero at the next call',
@@ -200,6 +206,122 @@ def test_start_verb_errors(fake, capsys):
     assert StartVerb().main(args=_start_args(fake, binary=bad)) == 1
     err = capsys.readouterr().err
     assert 'exited with code 3' in err and 'boom' in err
+
+
+# Stands in for the node: no rclpy here. It holds the instance socket of the real one and ends
+# with its daemon the same way, by the identity of the control socket.
+FAKE_PUBLISHER = textwrap.dedent('''\
+    import os, sys, time
+    from ros2ebpf import topic_statistics as ts
+    sock = sys.argv[sys.argv.index('--socket') + 1]
+    if '--broken' in sys.argv:
+        sys.exit("ModuleNotFoundError: No module named 'statistics_msgs'")
+    instance = ts.acquire_instance(os.path.abspath(sock))
+    if instance is None:
+        sys.exit(0)
+    daemon = ts.socket_identity(sock)
+    print('fake publisher up', flush=True)
+    while ts.socket_identity(sock) == daemon:
+        ts.drain(instance)
+        time.sleep(0.05)
+    print('fake publisher: ros2ebpfd stopped', flush=True)
+''')
+
+
+@pytest.fixture
+def fake_publisher(fake, tmp_path, monkeypatch):
+    """`ros2 ebpf start` runs FAKE_PUBLISHER as the topic statistics node; returns its extra argv."""
+    script = tmp_path / 'topic_statistics.py'
+    script.write_text(FAKE_PUBLISHER)
+    package_root = os.path.dirname(os.path.dirname(os.path.abspath(topic_statistics.__file__)))
+    monkeypatch.setenv('PYTHONPATH', os.pathsep.join(
+        p for p in (package_root, os.environ.get('PYTHONPATH')) if p))
+    extra = []
+    monkeypatch.setattr(topic_statistics, 'publisher_argv',
+                        lambda sock: [sys.executable, str(script), '--socket', sock] + extra)
+    with open(fake.config, 'a') as f:
+        f.write('topic_statistics:\n  enabled: true\n')
+    return extra
+
+
+def _publisher_log(fake):
+    return os.path.join(os.path.dirname(fake.log), topic_statistics.LOG_FILE)
+
+
+def test_topic_statistics_off_by_default(fake, capsys):
+    # the section is there and says nothing about `enabled`: no publisher, no word about it
+    with open(fake.config, 'a') as f:
+        f.write('topic_statistics:\n  topic: /statistics\n')
+    assert StartVerb().main(args=_start_args(fake)) == 0
+    try:
+        assert 'topic statistics' not in capsys.readouterr().out
+        assert topic_statistics.daemon_settings(fake.socket)['enabled'] is False
+        assert topic_statistics.running_publisher(fake.socket) is None
+        assert not os.path.exists(_publisher_log(fake))
+    finally:
+        StopVerb().main(args=argparse.Namespace(socket=fake.socket, timeout=10.0))
+    out = capsys.readouterr().out
+    assert 'stopped' in out and 'topic statistics' not in out
+
+
+def test_start_and_stop_verbs_with_topic_statistics(fake, fake_publisher, capsys):
+    log = _publisher_log(fake)
+    assert StartVerb().main(args=_start_args(fake)) == 0
+    out = capsys.readouterr().out
+    pid = topic_statistics.running_publisher(fake.socket)
+    assert pid is not None
+    assert f'topic statistics: publisher started (pid {pid}), /statistics every 2 s; log: {log}' in out
+    assert os.getsid(pid) != os.getsid(0)                   # detached, like the daemon
+    # a second start: neither a second daemon nor a second publisher
+    assert StartVerb().main(args=_start_args(fake)) == 0
+    out = capsys.readouterr().out
+    assert 'ros2ebpfd already running' in out
+    assert f'topic statistics: publisher already running (pid {pid})' in out
+    assert topic_statistics.running_publisher(fake.socket) == pid
+    # the publisher ends with its daemon, and stop waits for that
+    assert StopVerb().main(args=argparse.Namespace(socket=fake.socket, timeout=10.0)) == 0
+    out = capsys.readouterr().out
+    assert f'topic statistics publisher (pid {pid}) stopped' in out
+    assert topic_statistics.running_publisher(fake.socket) is None
+    assert 'ros2ebpfd stopped' in daemon.tail(log)
+
+
+def test_start_verb_starts_the_publisher_next_to_a_running_daemon(fake, fake_publisher, capsys):
+    # enabled after the daemon was started: `start` again brings the publisher
+    with open(fake.config) as f:
+        enabled = f.read()
+    with open(fake.config, 'w') as f:
+        f.write(enabled.replace('enabled: true', 'enabled: false'))
+    assert StartVerb().main(args=_start_args(fake)) == 0
+    try:
+        assert 'topic statistics' not in capsys.readouterr().out
+        assert topic_statistics.running_publisher(fake.socket) is None
+        # the fake daemon reads its file once: a new one stands in for the reload
+        StopVerb().main(args=argparse.Namespace(socket=fake.socket, timeout=10.0))
+        with open(fake.config, 'w') as f:
+            f.write(enabled)
+        proc = daemon.spawn(daemon.daemon_argv(fake.binary, fake.config, sudo=False), fake.log)
+        daemon.wait_ready(proc, fake.socket, timeout=10)
+        capsys.readouterr()
+        assert StartVerb().main(args=_start_args(fake)) == 0
+        out = capsys.readouterr().out
+        assert 'ros2ebpfd already running' in out and 'topic statistics: publisher started (pid' in out
+    finally:
+        StopVerb().main(args=argparse.Namespace(socket=fake.socket, timeout=10.0))
+    assert topic_statistics.running_publisher(fake.socket) is None
+
+
+def test_start_verb_when_the_publisher_does_not_start(fake, fake_publisher, capsys):
+    fake_publisher.append('--broken')                       # as without statistics_msgs
+    assert StartVerb().main(args=_start_args(fake)) == 1
+    try:
+        captured = capsys.readouterr()
+        assert 'ros2ebpfd started (pid' in captured.out     # the daemon is up all the same
+        assert 'error: topic statistics: the topic statistics publisher exited with code 1' in captured.err
+        assert "No module named 'statistics_msgs'" in captured.err
+        assert daemon.status(fake.socket) is not None
+    finally:
+        StopVerb().main(args=argparse.Namespace(socket=fake.socket, timeout=10.0))
 
 
 def _reset_args(fake, **kw):

@@ -73,6 +73,16 @@ With `/run/systemd/journal` mounted the daemon log is in the journal of the host
 
 Kubernetes (k3s/MicroK8s on the robot): `deploy/k8s/robot/` runs the same container as a DaemonSet; see §5.
 
+### Topic statistics on `/statistics` (opt-in)
+
+With `topic_statistics.enabled: true` in a host's `config.yaml`, `ros2 ebpf start` on that host also starts the node that publishes `statistics_msgs/msg/MetricsMessage` ([configuration.md](configuration.md#topic-statistics-on-a-ros-topic-opt-in)).
+There is one node per daemon, so per host, each with the endpoints of its host; on the shared topic the default `source_name: [host, comm, topic]` tells them apart.
+The daemon image has no ROS: for a daemon in a container, run the node in any ROS 2 environment of that host, against the control socket (mount `/run/ros2ebpf` out of the container) or `control.http`:
+
+```bash
+ros2 run ros2ebpf topic_statistics --host localhost:9478
+```
+
 ### Upgrading with an external exporter
 
 With `exporter.mode: external`, stop `ros2ebpf-exporter` before upgrading the daemon, and start the new version of both.
