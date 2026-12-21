@@ -6,7 +6,6 @@
  */
 #include <errno.h>
 #include <getopt.h>
-#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -138,14 +137,19 @@ int main(int argc, char **argv)
     signal(SIGTERM, on_signal);
     fprintf(stderr, "ros2ebpf-exporter %s: serving http://%s/metrics from %s\n",
             ROS2EBPF_EXPORTER_VERSION, listen_addr, st.pin_root);
+    /* an idle or slow client must not keep the next scrape waiting: server.c */
+    struct ros2ebpf_http_metrics http = { .fn = render_cb, .ctx = &st };
+    struct ros2ebpf_server *srv = ros2ebpf_server_new(NULL);
+    if (!srv || ros2ebpf_server_add(srv, lfd, ros2ebpf_http_metrics_request, &http, 0)) {
+        fprintf(stderr, "ros2ebpf-exporter: cannot serve %s\n", listen_addr);
+        return 1;
+    }
     while (!stop) {
-        struct pollfd p = { .fd = lfd, .events = POLLIN };
-        int r = poll(&p, 1, 1000);
-        if (r > 0)
-            ros2ebpf_http_serve_one(lfd, render_cb, &st);
-        else if (r < 0 && errno != EINTR)
+        int r = ros2ebpf_server_poll(srv, 1000);
+        if (r < 0 && r != -EINTR)
             break;
     }
+    ros2ebpf_server_free(srv);
     close(lfd);
     free(st.exp);
     return 0;

@@ -40,10 +40,11 @@ Cross build for aarch64: `-DBPF_TARGET_ARCH=arm64` for the BPF objects plus a no
 
 ```
 ros2ebpf_exporter/include/ros2ebpf/maps.h   map contract: structs, map names, ABI number, name hash
-ros2ebpf_exporter/include/ros2ebpf/exporter.h public API: maps_open, snapshot_read, render, http
+ros2ebpf_exporter/include/ros2ebpf/exporter.h public API: maps_open, snapshot_read, render, server, http
 ros2ebpf_exporter/src/maps_reader.c         bpf_obj_get + map iteration -> snapshot
 ros2ebpf_exporter/src/render.c              snapshot -> Prometheus text (aggregation by label set)
-ros2ebpf_exporter/src/http.c                minimal GET /metrics server
+ros2ebpf_exporter/src/server.c              non-blocking connections of a single-threaded loop (listeners, buffers, timeouts)
+ros2ebpf_exporter/src/http.c                minimal GET /metrics responder (a request function of server.c)
 ros2ebpf_exporter/src/exporter_main.c       standalone ros2ebpf-exporter (external mode)
 
 ros2ebpf_daemon/bpf/rmw_probes.bpf.c        uprobes: publish, take, services (and the actions made of them), destroy; tp_btf sched_process_exit
@@ -51,7 +52,7 @@ ros2ebpf_daemon/bpf/udp_drops.bpf.c         tp_btf udp_fail_queue_rcv_skb
 ros2ebpf_daemon/bpf/vmlinux_min.h           hand-maintained CO-RE subset of kernel types (x86 + arm64)
 ros2ebpf_daemon/src/probes.c                skeletons, pin root, shim registry + discovery, attach/detach, filters
 ros2ebpf_daemon/src/identity.c              /proc -> processes map, exit sweep, GC
-ros2ebpf_daemon/src/control.c               JSON-RPC over unix socket / HTTP
+ros2ebpf_daemon/src/control.c               JSON-RPC over unix socket / HTTP (request functions of server.c)
 ros2ebpf_daemon/src/config.c                libyaml -> struct config
 ros2ebpf_daemon/src/offsets.c               rolling/<arch> -> struct offsets; ELF symbol check
 ros2ebpf_daemon/src/udpmap.c                port -> pid/comm via /proc/net/udp + /proc/<pid>/fd

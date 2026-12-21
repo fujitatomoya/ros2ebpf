@@ -401,6 +401,33 @@ function end_to_end () {
         echo "FAIL curses monitor under a pty (exit $tty_rc)"; sed 's/\x1b\[[0-9;?]*[A-Za-z]//g' /tmp/monitor.tty | tail -20; fail=1
     fi
 
+    # #20: a client that keeps its control connection (the monitor asks every 2 s on one connection)
+    # held the daemon's loop, and Prometheus got "context deadline exceeded" for as long as it ran.
+    # A connected client, and a TCP connection that says nothing: /metrics over HTTP and a second
+    # control client are answered meanwhile.
+    python3 - > /tmp/held_client.log 2>&1 <<'PY' &
+import time
+
+from ros2ebpf.api import UnixClient
+
+client = UnixClient('/tmp/r2e.sock')
+for _ in range(8):
+    client.call('status')
+    client.call('snapshot')
+    time.sleep(1)
+client.close()
+PY
+    local held=$!
+    sleep 2
+    exec 9<>/dev/tcp/127.0.0.1/19477
+    scrape() { python3 -c "import urllib.request; body = urllib.request.urlopen('http://127.0.0.1:19477/metrics', timeout=3).read(); assert b'ros2_rmw_publish_total' in body"; }
+    if scrape; then echo "PASS /metrics over HTTP while a control client stays connected and a connection says nothing"; else echo "FAIL /metrics while a control client stays connected (#20)"; fail=1; fi
+    if timeout 3 ./install/bin/ros2ebpf-ctl -s /tmp/r2e.sock -q status; then echo "PASS a second control client meanwhile"; else echo "FAIL a second control client while another stays connected (#20)"; fail=1; fi
+    if wait $held; then echo "PASS the connected client got its 16 answers"; else echo "FAIL the connected client"; cat /tmp/held_client.log; fail=1; fi
+    exec 9>&-
+    # one connection, two requests further apart than the 5 s after which an idle one was closed
+    if ROS2EBPF_SOCKET=/tmp/r2e.sock ros2 ebpf monitor --once --interval 6 | grep -q 'local: healthy'; then echo "PASS monitor with 6 s between its requests"; else echo "FAIL monitor --interval 6: connection closed between two requests"; fail=1; fi
+
     # histogram bounds: the counts recorded under other bounds must not survive a change, neither on
     # reload nor on restart; a reload without a change keeps them. The talker publishes at 1 Hz.
     hcount() { val 'ros2_rmw_publish_period_seconds_count{host="e2e",domain_id="'${ROS_DOMAIN_ID}'",comm="talker",topic="/chatter"}'; }

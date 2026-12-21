@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-/* Minimal HTTP/1.1 responder: one request per connection, Connection: close. */
+/* Minimal HTTP/1.1 responder: one request per connection, Connection: close. The connection itself
+ * (accept, read, write, timeout) is server.c's: nothing here waits for the peer. */
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
@@ -7,7 +8,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <sys/time.h>
 #include <unistd.h>
 #include "ros2ebpf/exporter.h"
 
@@ -52,81 +52,56 @@ int ros2ebpf_http_listen(const char *addr)
     return fd >= 0 ? fd : err;
 }
 
-static int send_all(int fd, const char *p, size_t n)
-{
-    while (n) {
-        ssize_t w = send(fd, p, n, MSG_NOSIGNAL);
-        if (w < 0) {
-            if (errno == EINTR)
-                continue;
-            return -errno;
-        }
-        p += w;
-        n -= (size_t)w;
-    }
-    return 0;
-}
-
-static int respond(int fd, int status, const char *reason, const char *ctype,
+static int respond(struct ros2ebpf_buf *out, int status, const char *reason, const char *ctype,
                    const char *body, size_t body_len)
 {
-    char head[256];
-    int n = snprintf(head, sizeof(head),
-                     "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
-                     "Connection: close\r\n\r\n", status, reason, ctype, body_len);
-    int rc = send_all(fd, head, (size_t)n);
-    return rc ?: send_all(fd, body, body_len);
+    int rc = ros2ebpf_buf_printf(out,
+                                 "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
+                                 "Connection: close\r\n\r\n", status, reason, ctype, body_len);
+    return rc ? rc : ros2ebpf_buf_append(out, body, body_len);
 }
 
-int ros2ebpf_http_serve_one(int listen_fd, ros2ebpf_http_render_fn fn, void *ctx)
-{
-    int fd = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC);
-    if (fd < 0)
-        return -errno;
-    struct timeval tv = { .tv_sec = 5 };
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#define MAX_REQUEST 4096
 
-    char req[4096];
-    size_t got = 0;
-    while (got < sizeof(req) - 1) {
-        ssize_t r = recv(fd, req + got, sizeof(req) - 1 - got, 0);
-        if (r <= 0)
-            break;
-        got += (size_t)r;
-        req[got] = '\0';
-        if (strstr(req, "\r\n\r\n") || strstr(req, "\n\n"))
-            break;
+ssize_t ros2ebpf_http_metrics_request(void *ctx, char *in, size_t len, struct ros2ebpf_buf *out,
+                                      int *close_after)
+{
+    const struct ros2ebpf_http_metrics *m = ctx;
+    int rc;
+    *close_after = 1;
+    if (!strstr(in, "\r\n\r\n") && !strstr(in, "\n\n")) {
+        if (len < MAX_REQUEST)
+            return 0;               /* the rest of the header is on its way */
+        rc = respond(out, 431, "Request Header Fields Too Large", "text/plain",
+                     "request too large\n", 18);
+        return rc ? -1 : (ssize_t)len;
     }
-    req[got] = '\0';
 
     char method[8] = "", path[512] = "";
-    sscanf(req, "%7s %511s", method, path);
+    sscanf(in, "%7s %511s", method, path);
     char *q = strchr(path, '?');
     if (q)
         *q = '\0';
 
     if (strcmp(method, "GET") != 0 && strcmp(method, "HEAD") != 0) {
-        respond(fd, 405, "Method Not Allowed", "text/plain", "method not allowed\n", 19);
+        rc = respond(out, 405, "Method Not Allowed", "text/plain", "method not allowed\n", 19);
     } else if (strcmp(path, "/metrics") == 0) {
-        struct ros2ebpf_buf out = { 0 };
-        int rc = fn(ctx, &out);
-        if (rc)
-            respond(fd, 503, "Service Unavailable", "text/plain", "maps unavailable\n", 17);
+        struct ros2ebpf_buf body = { 0 };
+        if (m->fn(m->ctx, &body))
+            rc = respond(out, 503, "Service Unavailable", "text/plain", "maps unavailable\n", 17);
         else
-            respond(fd, 200, "OK", "text/plain; version=0.0.4; charset=utf-8",
-                    out.data ? out.data : "", out.len);
-        ros2ebpf_buf_free(&out);
+            rc = respond(out, 200, "OK", "text/plain; version=0.0.4; charset=utf-8",
+                         body.data ? body.data : "", body.len);
+        ros2ebpf_buf_free(&body);
     } else if (strcmp(path, "/healthz") == 0) {
-        respond(fd, 200, "OK", "text/plain", "ok\n", 3);
+        rc = respond(out, 200, "OK", "text/plain", "ok\n", 3);
     } else if (strcmp(path, "/") == 0) {
         static const char body[] =
             "<html><head><title>ros2ebpf</title></head><body><h1>ros2ebpf</h1>"
             "<p><a href=\"/metrics\">/metrics</a></p></body></html>\n";
-        respond(fd, 200, "OK", "text/html", body, sizeof(body) - 1);
+        rc = respond(out, 200, "OK", "text/html", body, sizeof(body) - 1);
     } else {
-        respond(fd, 404, "Not Found", "text/plain", "not found\n", 10);
+        rc = respond(out, 404, "Not Found", "text/plain", "not found\n", 10);
     }
-    close(fd);
-    return 0;
+    return rc ? -1 : (ssize_t)len;
 }
